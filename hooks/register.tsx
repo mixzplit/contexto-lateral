@@ -468,22 +468,126 @@ export const finalDe = (texto: string, ancho: number): string =>
  */
 export const SIN_ACTIVIDAD = 'sin actividad visible'
 
-/** La línea de actividad de la tarjeta: qué está haciendo el agente ahora. */
-export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho: number): string => {
+export type EstadoDeAgente = 'escribiendo' | 'herramienta' | 'pensando' | 'esperando'
+
+/** Lo que hace el agente ahora, según lo último que llegó de él. */
+export const estadoDeAgente = (actividad: ActividadDeAgente | undefined): EstadoDeAgente => {
+  switch (actividad?.ultimo) {
+    case 'texto':
+      return 'escribiendo'
+    case 'herramienta':
+      return 'herramienta'
+    case 'pensando':
+      return 'pensando'
+    default:
+      return 'esperando'
+  }
+}
+
+/** Un color por estado, del tema, para que sigan a la persona sea cual sea su tema (claro u oscuro). */
+export const COLOR_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
+  escribiendo: 'success',
+  herramienta: 'suggestion',
+  pensando: 'permission',
+  esperando: 'subtle',
+}
+
+export const ICONO_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
+  escribiendo: '✎',
+  herramienta: '▸',
+  pensando: '…',
+  esperando: '·',
+}
+
+const ORDEN_DE_ESTADOS: readonly EstadoDeAgente[] = ['escribiendo', 'herramienta', 'pensando', 'esperando']
+
+/** Cuántos agentes hay en cada estado, en un orden fijo y sin los estados vacíos. */
+export const resumenDeEstados = (
+  estados: ReadonlyArray<EstadoDeAgente>,
+): Array<{ estado: EstadoDeAgente; cantidad: number }> =>
+  ORDEN_DE_ESTADOS.map(estado => ({ estado, cantidad: estados.filter(e => e === estado).length })).filter(
+    r => r.cantidad > 0,
+  )
+
+/** La línea de actividad de la tarjeta en dos partes, para colorear el ícono por estado y dejar el texto aparte. */
+export const partesDeActividad = (
+  actividad: ActividadDeAgente | undefined,
+  ancho: number,
+): { estado: EstadoDeAgente; icono: string; texto: string } => {
+  const estado = estadoDeAgente(actividad)
+  const icono = ICONO_DE_ESTADO[estado]
+  const sitio = Math.max(1, ancho - 2)
+
   if (actividad === undefined) {
-    return SIN_ACTIVIDAD
+    return { estado, icono, texto: SIN_ACTIVIDAD }
   }
 
-  switch (actividad.ultimo) {
-    case 'texto':
-      return `✎ ${finalDe(actividad.texto.trim(), Math.max(2, ancho - 2))}`
+  switch (estado) {
+    case 'escribiendo':
+      return { estado, icono, texto: finalDe(actividad.texto.trim(), sitio) }
     case 'herramienta':
-      return recortar(`▸ ${actividad.llamadas.at(-1) ?? 'herramienta'}`, ancho)
+      return { estado, icono, texto: recortar(actividad.llamadas.at(-1) ?? 'herramienta', sitio) }
     case 'pensando':
-      return '… pensando'
+      return { estado, icono, texto: 'pensando' }
     default:
-      return SIN_ACTIVIDAD
+      return { estado, icono, texto: SIN_ACTIVIDAD }
   }
+}
+
+/** La línea de actividad de la tarjeta: qué está haciendo el agente ahora. */
+export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho: number): string => {
+  const { estado, icono, texto } = partesDeActividad(actividad, ancho)
+
+  return estado === 'esperando' ? texto : `${icono} ${texto}`
+}
+
+export const ANCHO_DEL_MEDIDOR = 8
+/** Con menos ancho que esto la tarjeta muestra solo el porcentaje, sin la barra. */
+export const ANCHO_PARA_EL_MEDIDOR = 30
+
+export type CargaDeAgente = {
+  tokens: string
+  barra: { llenos: string; vacios: string } | null
+  porcentaje: string
+  /** Columnas que ocupa todo junto: la descripción de la tarjeta se recorta para dejarles sitio. */
+  largo: number
+}
+
+/** Lo que la tarjeta muestra a la derecha de su descripción: los tokens, el medidor de contexto y su porcentaje. */
+export const cargaDeAgente = (tokens: number | null, porcentaje: number | null, ancho: number): CargaDeAgente => {
+  if (tokens === null) {
+    return { tokens: '', barra: null, porcentaje: '', largo: 0 }
+  }
+
+  const texto = formatear(tokens)
+  const pct = porcentaje === null ? '' : `${porcentaje}%`
+  const barra =
+    porcentaje !== null && ancho >= ANCHO_PARA_EL_MEDIDOR ? armarBarra(porcentaje, ANCHO_DEL_MEDIDOR, GLIFOS_FINOS) : null
+  const largo = texto.length + (barra === null ? 0 : ANCHO_DEL_MEDIDOR + 1) + (pct === '' ? 0 : pct.length + 1)
+
+  return { tokens: texto, barra, porcentaje: pct, largo }
+}
+
+/** Cuántos puntos de estado muestra, como mucho, la línea de una corrida de workflow. */
+export const PUNTOS_DE_UNA_CORRIDA = 10
+
+/** Cada cuántos cuadros de la animación el pulso baja un renglón. */
+export const CUADROS_POR_RENGLON_DEL_PULSO = 2
+
+/**
+ * El renglón de guía encendido en este cuadro: el pulso baja por las guías que se ven (las vacías se
+ * saltan) y vuelve a empezar arriba. Da -1 si no hay ninguna guía.
+ */
+export const indiceDelPulso = (numeroDeCuadro: number, guias: ReadonlyArray<string>): number => {
+  const visibles = guias.flatMap((guia, indice) => (guia.trim() === '' ? [] : [indice]))
+
+  if (visibles.length === 0) {
+    return -1
+  }
+
+  const paso = Math.floor(Math.max(0, numeroDeCuadro) / CUADROS_POR_RENGLON_DEL_PULSO)
+
+  return visibles[paso % visibles.length] ?? -1
 }
 
 /** Parte un texto en líneas de hasta `ancho` caracteres, por palabras, y se queda con las últimas. */
@@ -1240,20 +1344,27 @@ const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
 let pidiendoWorkflows = false
 
 /**
- * Cierra la vista de agentes. La vista de workflows del motor se dibuja debajo de la nuestra, que a
- * ventana completa la tapa: hay que cerrarla para que se vea.
+ * Devuelve la vista de agentes a su pestaña del lateral. La vista de workflows del motor se dibuja
+ * debajo de la nuestra, que a ventana completa la tapa: hay que dejarle la ventana.
  */
-const cerrarVistaDeAgentes = async ($: EngineInterface) => {
+const dejarLaVentana = async ($: EngineInterface) => {
   try {
     await $.ui.close({ id: PANEL_DE_AGENTES })
   } catch {
     // si no se pudo cerrar, el comando se pide igual
   }
+
+  try {
+    await $.ui.open(ABRIR_AGENTES)
+  } catch {
+    // sin la pestaña, se vuelve a abrir con /agentes
+  }
 }
 
 /**
  * El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente.
- * Cierra antes nuestra vista; si el motor no puede abrir `/workflows`, la reabre con el motivo.
+ * Antes deja la ventana (`dejarLaVentana`); si el motor no puede abrir `/workflows`, el motivo queda en
+ * el aviso de la pestaña «Agentes».
  */
 const abrirWorkflows = async ($: EngineInterface) => {
   if (pidiendoWorkflows) {
@@ -1264,7 +1375,7 @@ const abrirWorkflows = async ($: EngineInterface) => {
 
   try {
     await update($, aviso, () => 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)')
-    await cerrarVistaDeAgentes($)
+    await dejarLaVentana($)
     const resultado = await $.command.run({ command: 'workflows' })
     await update($, aviso, () => (resultado.text ? recortar(`/workflows: ${resultado.text}`, 200) : null))
   } catch (error) {
@@ -1272,8 +1383,6 @@ const abrirWorkflows = async ($: EngineInterface) => {
 
     try {
       await update($, aviso, () => recortar(`No se pudo abrir /workflows desde acá.${motivo}`, 200))
-      // la vista ya se cerró: se la reabre para que diga por qué no se pudo
-      await $.ui.open(ABRIR_VISTA_GRANDE)
     } catch {
       // sin aviso: no hay nada que reparar
     }
@@ -1287,13 +1396,14 @@ const ANCHO_MAXIMO_DE_LA_BARRA = 40
 
 const ABRIR = { id: PANEL, title: 'Contexto', columns: ANCHO_DEL_PANEL } as const
 
-/** Esc cierra la vista de agentes en lugar de dejarla sentada en el lateral. */
-const ABRIR_VISTA_GRANDE = {
-  id: PANEL_DE_AGENTES,
-  title: 'Agentes',
-  placement: 'full',
-  closeOnEscape: true,
-} as const
+/**
+ * La pestaña «Agentes»: queda siempre abierta en el lateral, junto a «Contexto» (el motor dibuja las
+ * pestañas mientras hay más de un panel abierto).
+ */
+const ABRIR_AGENTES = { id: PANEL_DE_AGENTES, title: 'Agentes', columns: ANCHO_DEL_PANEL } as const
+
+/** La misma pestaña a ventana completa. Esc la devuelve al lateral: no la cierra, la pestaña se queda. */
+const ABRIR_VISTA_GRANDE = { ...ABRIR_AGENTES, placement: 'full' } as const
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
@@ -1307,6 +1417,8 @@ export const register: Register = (on, options) => {
       description: 'Abre la vista de agentes: quién lanzó a quién, en vivo',
     })
 
+    // «Agentes» se abre primero: así «Contexto», que se abre último, es la pestaña que se ve al arrancar
+    void $.ui.open(ABRIR_AGENTES)
     void $.ui.open(ABRIR)
 
     $.clock.every(REVISION_DE_SHELLS_MS, () => {
@@ -1514,24 +1626,41 @@ export const register: Register = (on, options) => {
     return resultado
   })
 
-  // La vista de agentes (el botón «Ver en grande» o /agentes), en un panel propio que se abre a ventana
-  // completa y se cierra con Esc: el árbol de quién lanzó a quién, en vivo.
+  // La vista de agentes: el árbol de quién lanzó a quién, en vivo. Vive en su propio panel (la pestaña
+  // «Agentes», siempre junto a «Contexto»), que se abre a ventana completa con «Ver en grande» o /agentes.
   on('ui.render', { component: 'Pane', requestId: PANEL_DE_AGENTES }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-
     const enCurso: AgenteEnCurso[] = await read($, agentes)
     const principal: string | null = await read($, modeloPrincipal)
     const conocidas: Record<string, number> = await read($, ventanas)
-    // solo esta vista lee el cuadro: por eso la animación no redibuja el panel acoplado
-    const rueda = ruedaEnCuadro(await read($, cuadro))
+    // solo esta vista lee el cuadro: por eso la animación no redibuja el panel lateral
+    const numeroDeCuadro: number = await read($, cuadro)
+    const rueda = ruedaEnCuadro(numeroDeCuadro)
     const nota: string | null = await read($, aviso)
     const idAbierto: string | null = await read($, abierto)
     const ahora = await $.clock.now()
     const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
+    const grande = e.props.placement === 'full'
     const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
 
     if (enCurso.length > 0) {
       agendarCuadro($, ahora)
+    }
+
+    const estados = new Map(enCurso.map(a => [a.id, estadoDeAgente(actividadDe(a.id))] as const))
+    const resumen = resumenDeEstados([...estados.values()])
+    // solo una tarjeta de agente se despliega: sus guías crecen con ella para que la rama no se corte
+    const guiasDeTodas = filas.map(fila =>
+      guiasDeNodo(fila, fila.nodo.tipo === 'agente' && fila.nodo.clave === idAbierto),
+    )
+    // el pulso: un renglón de guía que se enciende y baja por el árbol, como el dato pasando de un nodo al siguiente
+    const pulso = indiceDelPulso(numeroDeCuadro, guiasDeTodas.flat())
+    const inicios: number[] = []
+    let corrido = 0
+
+    for (const guias of guiasDeTodas) {
+      inicios.push(corrido)
+      corrido += guias.length
     }
 
     return (
@@ -1543,8 +1672,25 @@ export const register: Register = (on, options) => {
           <Text dimColor>{` (${enCurso.length}) `}</Text>
           {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
         </Box>
-        <Text dimColor>{recortar('Tab y Enter, o un clic: ver qué hace el agente', columnas)}</Text>
-        <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+        {resumen.length > 0 && (
+          <Box>
+            {resumen.map(r => (
+              <Text key={`resumen:${r.estado}`} color={COLOR_DE_ESTADO[r.estado]}>
+                {`${ICONO_DE_ESTADO[r.estado]} ${r.cantidad}  `}
+              </Text>
+            ))}
+          </Box>
+        )}
+        <Text dimColor>
+          {recortar(grande ? 'Tab y Enter, o un clic: ver qué hace el agente' : 'Un clic en un agente: ver qué hace', columnas)}
+        </Text>
+        {grande ? (
+          <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+        ) : (
+          <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+            Ver en grande
+          </Button>
+        )}
         {enCurso.some(a => a.esWorkflow) && (
           <Button key="abrir-workflows" onPress={() => abrirWorkflows($)}>
             Abrir /workflows
@@ -1556,33 +1702,56 @@ export const register: Register = (on, options) => {
           {'● Sesión principal'}
           {principal !== null && <Text dimColor>{` · ${modeloCorto(principal)}`}</Text>}
         </Button>
-        {enCurso.length === 0 && <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>}
+        {enCurso.length === 0 && (
+          <Box flexDirection="column">
+            <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>
+            <Text dimColor>{recortar('  Cuando arranque un agente o un workflow, aparece acá.', columnas)}</Text>
+          </Box>
+        )}
         <Box key="arbol" flexDirection="column" overflowY="scroll">
-          {filas.map(fila => {
+          {filas.map((fila, indice) => {
             const { nodo } = fila
-            // solo una tarjeta de agente se despliega: sus guías crecen con ella para que la rama no se corte
+            const guias = guiasDeTodas[indice] ?? []
+            const inicio = inicios[indice] ?? 0
             const desplegado = nodo.tipo === 'agente' && nodo.clave === idAbierto
-            const guias = guiasDeNodo(fila, desplegado)
             const margen = (
               <Box flexDirection="column">
-                {guias.map((guia, renglon) => (
-                  <Text key={`${nodo.clave}:guia${renglon}`} dimColor>
-                    {guia}
-                  </Text>
-                ))}
+                {guias.map((guia, renglon) => {
+                  const encendido = inicio + renglon === pulso
+
+                  return (
+                    <Text
+                      key={`${nodo.clave}:guia${renglon}`}
+                      color={encendido ? 'claude' : undefined}
+                      bold={encendido}
+                      dimColor={!encendido}
+                    >
+                      {guia}
+                    </Text>
+                  )
+                })}
               </Box>
             )
 
             if (nodo.tipo === 'corrida') {
-              const inicio = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
+              const desde = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
               const nombre = nodo.corrida?.startsWith('wf_') ? ` ${nodo.corrida.slice(0, 11)}` : ''
               const cantidad = `${nodo.hijos.length} agente${nodo.hijos.length === 1 ? '' : 's'}`
+              // un punto por agente de la corrida, del color de lo que hace
+              const puntos = nodo.hijos
+                .slice(0, PUNTOS_DE_UNA_CORRIDA)
+                .map(h => (h.agente === null ? 'esperando' : (estados.get(h.agente.id) ?? 'esperando')))
 
               return (
                 <Box key={`fila:${nodo.clave}`}>
                   {margen}
-                  <Text color="warning" bold>{`⚙ workflow${nombre}`}</Text>
-                  <Text dimColor>{` · ${cantidad} · ${formatearDuracion(ahora - inicio)}`}</Text>
+                  <Text color="warning" bold inverse>{` ⚙ workflow${nombre} `}</Text>
+                  <Text dimColor>{` ${cantidad} · ${formatearDuracion(ahora - desde)} `}</Text>
+                  {puntos.map((estado, punto) => (
+                    <Text key={`${nodo.clave}:punto${punto}`} color={COLOR_DE_ESTADO[estado]}>
+                      ●
+                    </Text>
+                  ))}
                 </Box>
               )
             }
@@ -1593,39 +1762,63 @@ export const register: Register = (on, options) => {
               return null
             }
 
+            const estado = estados.get(agente.id) ?? 'esperando'
             const color = colorDeModelo(agente.modelo)
             const ancho = anchoDeTarjeta(columnas, fila.guias.length)
             const interior = ancho - 4
             const pct = porcentajeDeAgente(agente, conocidas)
-            const titulo = `${rueda} ${modeloCorto(agente.modelo)}`
-            const detalle = `${etiquetaDeAgente(agente)} · ${formatearDuracion(ahora - (agente.inicio ?? agente.visto))}`
-            const cola =
-              agente.tokens === null
-                ? ' · esperando'
-                : ` · ${formatear(agente.tokens)}${pct === null ? '' : ` ${pct}%`}`
+            const carga = cargaDeAgente(agente.tokens, pct, interior)
+            const pastilla = ` ${rueda} ${modeloCorto(agente.modelo)} `
+            const tiempo = formatearDuracion(ahora - (agente.inicio ?? agente.visto))
+            const etiqueta = recortar(
+              etiquetaDeAgente(agente),
+              Math.max(0, interior - pastilla.length - tiempo.length - 1),
+            )
             const actividad = actividadDe(agente.id)
+            const partes = partesDeActividad(actividad, interior)
             const detalleDesplegado = desplegado ? lineasDeDetalle(actividad, interior) : []
 
             return (
               <Box key={`fila:${nodo.clave}`}>
                 {margen}
                 <Button key={`nodo:${nodo.clave}`} plain onPress={() => alPulsarNodo($, agente)}>
-                  <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
-                    <Box>
-                      <Text color={color} bold>
-                        {titulo}
+                  <Box
+                    borderStyle={agente.esWorkflow ? 'bold' : 'round'}
+                    borderColor={color}
+                    borderDimColor={estado === 'esperando'}
+                    paddingX={1}
+                    flexDirection="column"
+                    width={ancho}
+                  >
+                    <Box justifyContent="space-between">
+                      <Box>
+                        <Text color={color} bold inverse>
+                          {pastilla}
+                        </Text>
+                        <Text dimColor>{etiqueta}</Text>
+                      </Box>
+                      <Text dimColor>{tiempo}</Text>
+                    </Box>
+                    <Box justifyContent="space-between">
+                      <Text bold wrap="truncate-end">
+                        {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - carga.largo - 1))}
                       </Text>
-                      <Text dimColor>{recortar(detalle, Math.max(0, interior - titulo.length))}</Text>
+                      <Box flexShrink={0}>
+                        <Text dimColor>{carga.tokens}</Text>
+                        {carga.barra !== null && <Text>{' '}</Text>}
+                        {carga.barra !== null && <Text color={colorDeContexto(pct ?? 0)}>{carga.barra.llenos}</Text>}
+                        {carga.barra !== null && <Text dimColor>{carga.barra.vacios}</Text>}
+                        {carga.porcentaje !== '' && (
+                          <Text color={colorDeContexto(pct ?? 0)} bold>{` ${carga.porcentaje}`}</Text>
+                        )}
+                      </Box>
                     </Box>
                     <Box>
-                      <Text wrap="truncate-end">
-                        {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - cola.length))}
+                      <Text color={COLOR_DE_ESTADO[estado]} bold>
+                        {partes.icono}
                       </Text>
-                      <Text dimColor>{cola}</Text>
+                      <Text dimColor={estado === 'esperando'} wrap="truncate-end">{` ${partes.texto}`}</Text>
                     </Box>
-                    <Text dimColor wrap="truncate-end">
-                      {lineaDeActividad(actividad, interior)}
-                    </Text>
                     {detalleDesplegado.map((linea, renglon) => (
                       <Text
                         key={`${nodo.clave}:detalle${renglon}`}
@@ -1682,6 +1875,8 @@ export const register: Register = (on, options) => {
 
     return (
       <Box key="panel" flexDirection="column" {...altoCompleto}>
+        {/* una fila de aire: con la pestaña «Agentes» abierta, las pestañas quedan justo encima del logo */}
+        <Text>{' '}</Text>
         <Box>
           <Box flexDirection="column">
             <Text color="claude">{' ▐▛███▜▌'}</Text>

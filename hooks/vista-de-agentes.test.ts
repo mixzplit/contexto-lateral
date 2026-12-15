@@ -6,8 +6,13 @@ import {
   ACTIVIDAD_VACIA,
   ALTO_DE_DETALLE,
   ALTO_DE_TARJETA,
+  ANCHO_DEL_MEDIDOR,
   ANCHO_MAXIMO_DE_TARJETA,
+  ANCHO_PARA_EL_MEDIDOR,
   COLA_DE_TEXTO,
+  COLOR_DE_ESTADO,
+  CUADROS_POR_RENGLON_DEL_PULSO,
+  ICONO_DE_ESTADO,
   LINEAS_DE_LLAMADAS,
   LINEAS_DE_TEXTO,
   LLAMADAS_RECORDADAS,
@@ -19,17 +24,22 @@ import {
   anchoDeTarjeta,
   aplanarArbol,
   armarArbolDeAgentes,
+  cargaDeAgente,
   conLlamada,
   conPensando,
   conTexto,
   cuadroSigueEnCamino,
   envolver,
+  estadoDeAgente,
   etiquetaDeAgente,
   finalDe,
   formatearDuracion,
   guiasDeNodo,
+  indiceDelPulso,
   lineaDeActividad,
   lineasDeDetalle,
+  partesDeActividad,
+  resumenDeEstados,
   resumenDeLlamada,
   ruedaEnCuadro,
 } from './register'
@@ -326,6 +336,81 @@ describe('actividad de los agentes', () => {
   })
 })
 
+describe('diseño de la vista de agentes', () => {
+  test('el estado de un agente sale de lo último que hizo', () => {
+    expect(estadoDeAgente(undefined)).toBe('esperando')
+    expect(estadoDeAgente(ACTIVIDAD_VACIA)).toBe('esperando')
+    expect(estadoDeAgente(conTexto(ACTIVIDAD_VACIA, 'a'))).toBe('escribiendo')
+    expect(estadoDeAgente(conLlamada(ACTIVIDAD_VACIA, 'Bash: ls'))).toBe('herramienta')
+    expect(estadoDeAgente(conPensando(ACTIVIDAD_VACIA))).toBe('pensando')
+  })
+
+  test('cada estado tiene su ícono y su color, y no se repite ninguno', () => {
+    const estados = ['escribiendo', 'herramienta', 'pensando', 'esperando'] as const
+
+    expect(new Set(estados.map(e => ICONO_DE_ESTADO[e])).size).toBe(4)
+    expect(new Set(estados.map(e => COLOR_DE_ESTADO[e])).size).toBe(4)
+  })
+
+  test('el resumen cuenta por estado, en un orden fijo y sin los estados vacíos', () => {
+    expect(resumenDeEstados([])).toEqual([])
+    expect(resumenDeEstados(['esperando', 'herramienta', 'escribiendo', 'escribiendo'])).toEqual([
+      { estado: 'escribiendo', cantidad: 2 },
+      { estado: 'herramienta', cantidad: 1 },
+      { estado: 'esperando', cantidad: 1 },
+    ])
+  })
+
+  test('las partes de la actividad separan el ícono del texto y caben en el ancho', () => {
+    expect(partesDeActividad(undefined, 30)).toEqual({ estado: 'esperando', icono: '·', texto: SIN_ACTIVIDAD })
+    expect(partesDeActividad(conPensando(ACTIVIDAD_VACIA), 30)).toEqual({
+      estado: 'pensando',
+      icono: '…',
+      texto: 'pensando',
+    })
+    expect(partesDeActividad(conLlamada(ACTIVIDAD_VACIA, 'Bash: git status'), 30)).toEqual({
+      estado: 'herramienta',
+      icono: '▸',
+      texto: 'Bash: git status',
+    })
+
+    const larga = partesDeActividad(conTexto(ACTIVIDAD_VACIA, 'x'.repeat(100)), 20)
+    expect(larga.icono).toBe('✎')
+    expect(larga.icono.length + 1 + larga.texto.length).toBeLessThanOrEqual(20)
+  })
+
+  test('la carga muestra tokens, medidor y porcentaje, y el medidor se va si falta ancho', () => {
+    expect(cargaDeAgente(null, null, 40)).toEqual({ tokens: '', barra: null, porcentaje: '', largo: 0 })
+    // sin la ventana del modelo no hay porcentaje ni medidor: solo los tokens
+    expect(cargaDeAgente(84_900, null, 40)).toMatchObject({ tokens: '84.9k', barra: null, porcentaje: '', largo: 5 })
+
+    const ancha = cargaDeAgente(84_900, 8, ANCHO_PARA_EL_MEDIDOR)
+    expect(ancha.barra).not.toBeNull()
+    expect(`${ancha.barra?.llenos}${ancha.barra?.vacios}`).toHaveLength(ANCHO_DEL_MEDIDOR)
+    expect(ancha.porcentaje).toBe('8%')
+    // los tokens, un espacio, el medidor, un espacio y el porcentaje
+    expect(ancha.largo).toBe(5 + 1 + ANCHO_DEL_MEDIDOR + 1 + 2)
+
+    const angosta = cargaDeAgente(84_900, 8, ANCHO_PARA_EL_MEDIDOR - 1)
+    expect(angosta.barra).toBeNull()
+    expect(angosta.porcentaje).toBe('8%')
+    expect(angosta.largo).toBe(5 + 1 + 2)
+  })
+
+  test('el pulso baja por las guías que se ven, salta las vacías y vuelve a empezar', () => {
+    // el índice 2 es un renglón de guía vacío: el pulso no se detiene ahí
+    const guias = ['   │  ', '   ├─ ', '      ', '   └─ ']
+    const paso = CUADROS_POR_RENGLON_DEL_PULSO
+
+    expect([0, paso, 2 * paso, 3 * paso, 4 * paso].map(cuadro => indiceDelPulso(cuadro, guias))).toEqual([0, 1, 3, 0, 1])
+    // dentro de un mismo paso no se mueve
+    expect(indiceDelPulso(paso - 1, guias)).toBe(0)
+    expect(indiceDelPulso(0, [])).toBe(-1)
+    expect(indiceDelPulso(5, ['   ', '      '])).toBe(-1)
+    expect(indiceDelPulso(-4, guias)).toBe(0)
+  })
+})
+
 describe('vista de agentes en el panel', () => {
   const ORIGEN = { kind: 'plugin' as const, name: 'contexto-lateral' }
 
@@ -340,13 +425,16 @@ describe('vista de agentes en el panel', () => {
     fork: false,
   }
 
-  /** Sin `placement`, la vista de agentes (su propio panel); con `'dock'`, el panel lateral. */
-  const montar = ($: Engine, placement: 'dock' | 'full' = 'full') =>
+  /**
+   * Sin `placement`, la vista de agentes a ventana completa; con `'dock'`, el panel lateral. Para ver la
+   * pestaña «Agentes» en el lateral se pasa también su id.
+   */
+  const montar = ($: Engine, placement: 'dock' | 'full' = 'full', requestId?: string) =>
     $.ui.mount({
       plugin: 'contexto-lateral',
       surface: 'terminal',
       component: 'Pane',
-      requestId: placement === 'full' ? 'contexto-lateral-agentes' : 'contexto-lateral',
+      requestId: requestId ?? (placement === 'full' ? 'contexto-lateral-agentes' : 'contexto-lateral'),
       props: {
         title: 'Contexto',
         isFocused: false,
@@ -372,6 +460,9 @@ describe('vista de agentes en el panel', () => {
     const ui = await montar($)
     expect(await ui.find({ type: 'Text', text: 'Agentes en vivo' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Nada en ejecución por ahora/ })).toBeDefined()
+    // sin agentes no hay nada que resumir ni nada a lo que apuntar: solo una invitación a lanzar uno
+    expect(await ui.find({ type: 'Text', text: /^[✎▸…·] \d/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /aparece acá/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'Esc: volver al panel' })).toBeDefined()
     await ui.unmount()
   })
@@ -403,6 +494,8 @@ describe('vista de agentes en el panel', () => {
     const ui = await montar($)
     expect(await ui.find({ type: 'Text', text: '⚙ workflow wf_abcdef12' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /2 agentes/ })).toBeDefined()
+    // un punto por agente de la corrida, del color de lo que hace
+    expect(await ui.findAll({ type: 'Text', text: '●' })).toHaveLength(2)
     await ui.unmount()
   })
 
@@ -626,12 +719,28 @@ describe('vista de agentes en el panel', () => {
       await paso($, 'es1')
 
       const ui = await montar($)
-      expect(await ui.find({ type: 'Text', text: '✎ Había una vez un faro junto al mar' })).toBeDefined()
+      // el ícono de «escribiendo» va aparte del texto, para colorearlo
+      expect(await ui.find({ type: 'Text', text: '✎' })).toBeDefined()
 
       // la frase está una vez, en la línea de actividad; al desplegar se suma la del detalle
       expect(await ui.findAll({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toHaveLength(1)
       await ui.press({ key: 'nodo:es1' })
       expect(await ui.findAll({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toHaveLength(2)
+      await ui.unmount()
+    })
+
+    test('el encabezado resume cuántos agentes hay en cada estado', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'escritor': 'rs1', 'callado': 'rs2' })
+      conTrozos(on, ['hola'])
+
+      await $.agent.spawn({ ...SPAWN, description: 'escritor' })
+      await $.agent.spawn({ ...SPAWN, description: 'callado' })
+      await paso($, 'rs1')
+
+      const ui = await montar($)
+      expect(await ui.find({ type: 'Text', text: /^✎ 1\s*$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^· 1\s*$/ })).toBeDefined()
       await ui.unmount()
     })
 
@@ -655,7 +764,7 @@ describe('vista de agentes en el panel', () => {
       await paso($, 'pe1')
 
       const ui = await montar($)
-      expect(await ui.find({ type: 'Text', text: '… pensando' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'pensando' })).toBeDefined()
       await ui.unmount()
     })
 
@@ -671,7 +780,7 @@ describe('vista de agentes en el panel', () => {
 
       const antes = await montar($)
       await antes.press({ key: 'nodo:vo1' })
-      expect(await antes.find({ type: 'Text', text: '✎ hola' })).toBeDefined()
+      expect(await antes.find({ type: 'Text', text: 'hola' })).toBeDefined()
       expect(await antes.find({ type: 'Text', text: DETALLE })).toBeDefined()
       await antes.unmount()
 
@@ -719,7 +828,7 @@ describe('vista de agentes en el panel', () => {
       await $.tool.call({ tool: 'Bash', command: 'ls' })
 
       const ui = await montar($)
-      expect(await ui.find({ type: 'Text', text: '▸ Bash: git status' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'Bash: git status' })).toBeDefined()
       // y la de la sesión principal no se coló en la tarjeta de nadie
       expect(await ui.find({ type: 'Text', text: /Bash: ls/ })).toBeUndefined()
       await ui.unmount()
@@ -755,7 +864,7 @@ describe('vista de agentes en el panel', () => {
       await con.unmount()
     })
 
-    test('el botón cierra la vista de agentes y después le pide al motor el comando /workflows', async ($, on) => {
+    test('el botón devuelve la vista a su pestaña y después le pide al motor el comando /workflows', async ($, on) => {
       mock.clock(on)
       conAgentes(on, { 'trabajador': 'wk4' })
       const orden: string[] = []
@@ -764,6 +873,11 @@ describe('vista de agentes en el panel', () => {
         orden.push(`cerrar ${e.id}`)
 
         return { value: undefined }
+      })
+      on('ui.open', (_$, e) => {
+        orden.push(`abrir ${e.id} ${e.placement ?? 'en el lateral'}`)
+
+        return { value: { isPlaced: true } }
       })
       on('command.run', (_$, e) => {
         pedidos.push(e)
@@ -778,8 +892,13 @@ describe('vista de agentes en el panel', () => {
       await ui.press({ key: 'abrir-workflows' })
       expect(pedidos).toHaveLength(1)
       expect(pedidos[0]).toMatchObject({ command: 'workflows', args: '' })
-      // la vista de workflows del motor se dibuja debajo de la nuestra: si no se cierra antes, la tapa
-      expect(orden).toEqual(['cerrar contexto-lateral-agentes', 'pedir workflows'])
+      // la vista de workflows del motor se dibuja debajo de la nuestra: a ventana completa la tapa, así
+      // que antes de pedirla la vista vuelve a su pestaña del lateral
+      expect(orden).toEqual([
+        'cerrar contexto-lateral-agentes',
+        'abrir contexto-lateral-agentes en el lateral',
+        'pedir workflows',
+      ])
       expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows/ })).toBeUndefined()
       await ui.unmount()
     })
@@ -805,7 +924,7 @@ describe('vista de agentes en el panel', () => {
       await ui.unmount()
     })
 
-    test('si el motor no puede abrirlo, reabre la vista con el motivo en lugar de callar', async ($, on) => {
+    test('si el motor no puede abrirlo, el motivo queda en la pestaña de agentes y no se pierde la pestaña', async ($, on) => {
       mock.clock(on)
       conAgentes(on, { 'trabajador': 'wk5' })
       const abiertos: Array<{ id: string; placement?: string }> = []
@@ -824,8 +943,9 @@ describe('vista de agentes en el panel', () => {
       const ui = await montar($)
       await ui.press({ key: 'abrir-workflows' })
       expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows desde acá/ })).toBeDefined()
-      // la vista se había cerrado para dejar ver /workflows: sin él, se la vuelve a abrir para mostrar el motivo
-      expect(abiertos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full' })
+      // la vista ya volvió a su pestaña antes de pedir el comando, y ahí se queda con el motivo a la vista
+      expect(abiertos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes' })
+      expect(abiertos.at(-1)?.placement).toBeUndefined()
       await ui.unmount()
     })
 
@@ -918,8 +1038,9 @@ describe('vista de agentes en el panel', () => {
     const ui = await montar($, 'dock')
     expect(await ui.find({ type: 'Button', text: 'Ver en grande' })).toBeDefined()
     await ui.press({ key: 'ver-agentes' })
-    // Esc cierra la vista: no queda un panel sentado a ventana completa
-    expect(pedidos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full', closeOnEscape: true })
+    // Esc la devuelve al lateral sin cerrarla: la pestaña «Agentes» no se pierde
+    expect(pedidos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full' })
+    expect(pedidos.at(-1)).not.toHaveProperty('closeOnEscape')
     await ui.unmount()
   })
 
@@ -960,8 +1081,63 @@ describe('vista de agentes en el panel', () => {
 
     expect(delLateral.length).toBeGreaterThan(0)
     expect(delLateral.every(p => p.placement === undefined)).toBe(true)
-    expect(delasAgentes.length).toBe(2)
-    expect(delasAgentes.every(p => p.placement === 'full')).toBe(true)
+    // la vista grande se pidió dos veces (/agentes y el botón); la pestaña, al abrir la sesión, sin ventana completa
+    expect(delasAgentes.filter(p => p.placement === 'full')).toHaveLength(2)
+    expect(delasAgentes.filter(p => p.placement === undefined).length).toBeGreaterThan(0)
+  })
+
+  test('al abrir la sesión, la pestaña «Agentes» se abre antes que «Contexto» para que se vea «Contexto»', async ($, on) => {
+    const pedidos: Array<{ id: string }> = []
+    on('env.get', () => ({ value: undefined }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('command.register', () => ({ value: { command: 'contexto' } }))
+    on('ui.open', (_$, e) => {
+      pedidos.push(e)
+
+      return { value: { isPlaced: true } }
+    })
+    mock.clock(on)
+
+    await $.session.start({ cwd: 'C:\\trabajo\\mi-proyecto', surface: 'terminal', isInteractive: true })
+    for (let i = 0; i < 100; i += 1) {
+      await Promise.resolve()
+    }
+
+    const ids = pedidos.map(p => p.id)
+    expect(ids).toContain('contexto-lateral-agentes')
+    expect(ids).toContain('contexto-lateral')
+    // el último que se abre es el que el motor muestra: debe ser el panel de siempre
+    expect(ids.indexOf('contexto-lateral-agentes')).toBeLessThan(ids.indexOf('contexto-lateral'))
+  })
+
+  test('el logo queda una fila más abajo, para que las pestañas no lo pisen', async ($, on) => {
+    mock.clock(on)
+
+    const ui = await montar($, 'dock')
+    const textos = await ui.findAll({ type: 'Text' })
+    const posicionDelLogo = textos.findIndex(t => t.text.includes('▐▛███▜▌'))
+
+    expect(posicionDelLogo).toBeGreaterThan(0)
+    // todo lo que hay antes del logo es aire
+    expect(textos.slice(0, posicionDelLogo).every(t => t.text.trim() === '')).toBe(true)
+    await ui.unmount()
+  })
+
+  test('en el lateral la vista es compacta: ofrece «Ver en grande» y no habla de Esc', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'agente lateral': 'lt1' })
+
+    await $.agent.spawn({ ...SPAWN, description: 'agente lateral' })
+
+    const lateral = await montar($, 'dock', 'contexto-lateral-agentes')
+    expect(await lateral.find({ type: 'Button', text: 'Ver en grande' })).toBeDefined()
+    expect(await lateral.find({ type: 'Text', text: /Esc: volver al panel/ })).toBeUndefined()
+    await lateral.unmount()
+
+    const grande = await montar($)
+    expect(await grande.find({ type: 'Button', text: 'Ver en grande' })).toBeUndefined()
+    expect(await grande.find({ type: 'Text', text: /Esc: volver al panel/ })).toBeDefined()
+    await grande.unmount()
   })
 
   test('/agentes abre el panel en vista grande', async ($, on) => {
@@ -979,7 +1155,8 @@ describe('vista de agentes en el panel', () => {
       presentation: { columns: 200, isFullscreen: true },
     })
 
-    expect(pedidos[0]).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full', closeOnEscape: true })
+    expect(pedidos[0]).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full' })
+    expect(pedidos[0]).not.toHaveProperty('closeOnEscape')
   })
 
   test('la vista grande avanza sola mientras hay agentes', async ($, on) => {
