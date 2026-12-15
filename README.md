@@ -7,7 +7,7 @@
 <table>
 <tr>
 <td valign="top" width="320">
-<img src="docs/panel.png" width="311" alt="Panel de contexto-lateral con el contexto, los modelos, los tokens, el proyecto y las cuotas de uso">
+<img src="docs/panel.png" width="313" alt="Panel de contexto-lateral con el contexto, los modelos, los tokens, el proyecto con su rama y sus archivos cambiados, los servidores MCP y las cuotas de uso">
 </td>
 <td valign="top">
 
