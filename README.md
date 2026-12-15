@@ -56,7 +56,7 @@
 
 - El proyecto, la rama y el worktree (este último solo si estás en uno). Debajo, una línea «archivos: 5 sin comitear  0 comiteados»: en rojo los archivos «sin comitear» y en verde los «comiteados», que son los que cambiaron en commits desde que abriste la sesión; si son cero, van en gris. Si el panel es demasiado angosto para la línea entera, «archivos:» pasa a su propia línea y los números van debajo. Al cambiar de rama, lo comiteado vuelve a contar desde cero. Se leen con `git` como mucho una vez cada 15 segundos y solo si hubo actividad, sin tomar el lock del índice. Fuera de un repositorio de git no aparecen.
 - Los servidores MCP que instalaste vos, con un ✔ verde si están conectados y una ✘ roja si no (también cuando piden iniciar sesión). No muestra los conectores de claude.ai ni, por defecto, los servidores que traen los plugins (los que empiezan con `plugin:`). Para ver también los de los plugins, activa la opción **Mostrar servidores MCP de plugins** (ver [Opciones](#opciones)). Se consultan con `claude mcp list` al abrir la sesión y cada 10 minutos; la consulta tarda unos segundos (mientras lee por primera vez, la sección dice «Consultando estados…»), corre en tu máquina y no gasta tokens del modelo. Con `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` definida no se consulta y la sección no aparece.
-- Las cuotas de uso de 5 horas y semanal.
+- Las cuotas de uso de 5 horas y semanal. Si Claude Code no informa una de las dos ventanas (por ejemplo, porque tu plan no la tiene), esa muestra «sin dato» en lugar de un número inventado.
 
 ## Opciones
 
