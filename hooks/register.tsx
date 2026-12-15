@@ -445,8 +445,14 @@ const CAMPOS_DE_LLAMADA = ['command', 'pattern', 'file_path', 'path', 'url', 'qu
 
 /** `Bash: git status`, `Read: src/index.ts`: el nombre de la herramienta y lo que la entrada tenga de más claro. */
 export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<string, unknown>>): string => {
+  // un shell casi siempre empieza con `cd <ruta> &&`, que se come el ancho y tapa el comando de verdad
+  const deShell =
+    (herramienta === 'Bash' || herramienta === 'PowerShell') && typeof entrada.command === 'string'
+      ? etiquetaDeShell(entrada.command, typeof entrada.description === 'string' ? entrada.description : '')
+      : ''
   const campo = CAMPOS_DE_LLAMADA.find(nombre => typeof entrada[nombre] === 'string' && entrada[nombre] !== '')
-  const detalle = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+  const generico = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+  const detalle = deShell !== '' ? deShell : generico
 
   return recortar(detalle === '' ? herramienta : `${herramienta}: ${detalle}`, 80)
 }
@@ -455,10 +461,17 @@ export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<s
 export const finalDe = (texto: string, ancho: number): string =>
   texto.length <= ancho ? texto : `…${texto.slice(-Math.max(1, ancho - 1))}`
 
+/**
+ * Lo que dice la tarjeta cuando no llegó nada del agente. «Visible» y no «todavía»: puede que no haya
+ * hecho nada, o que el mod no vea su actividad (un workflow remoto no tiene bucle local, y un reload
+ * vacía la memoria de lo que ya había llegado).
+ */
+export const SIN_ACTIVIDAD = 'sin actividad visible'
+
 /** La línea de actividad de la tarjeta: qué está haciendo el agente ahora. */
 export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho: number): string => {
   if (actividad === undefined) {
-    return 'sin actividad todavía'
+    return SIN_ACTIVIDAD
   }
 
   switch (actividad.ultimo) {
@@ -469,7 +482,7 @@ export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho
     case 'pensando':
       return '… pensando'
     default:
-      return 'sin actividad todavía'
+      return SIN_ACTIVIDAD
   }
 }
 
@@ -516,7 +529,9 @@ const rellenar = (lineas: string[], cantidad: number): string[] =>
 export const lineasDeDetalle = (actividad: ActividadDeAgente | undefined, ancho: number): string[] => {
   const llamadas = (actividad?.llamadas ?? []).slice(-LINEAS_DE_LLAMADAS).map(l => recortar(l, ancho))
   const texto = actividad?.texto.trim() ?? ''
-  const escrito = envolver(texto.length >= COLA_DE_TEXTO ? `…${texto}` : texto, ancho, LINEAS_DE_TEXTO)
+  // si lo recordado llegó al tope, lo escrito empezó antes: la primera línea lo avisa con una elipsis
+  const cortado = (actividad?.texto.length ?? 0) >= COLA_DE_TEXTO
+  const escrito = envolver(cortado ? `…${texto}` : texto, ancho, LINEAS_DE_TEXTO)
 
   return [
     'Últimas llamadas',
@@ -862,34 +877,45 @@ const refrescarProyecto = async ($: EngineInterface) => {
   }
 }
 
+/** Cuánto se espera a un cuadro agendado antes de darlo por perdido y agendar otro. */
+export const PLAZO_DE_UN_CUADRO_MS = PASO_DE_ANIMACION_MS * 10
+
 /**
- * Si ya hay un cuadro de la animación esperando su turno. Cada dibujo de la vista grande agenda uno
- * solo, aunque lo dibujen muchas veces seguidas. Es una variable del módulo: un reload la baja junto
- * con los temporizadores del módulo viejo, así que no puede quedar trabada.
+ * Si el cuadro agendado en `agendadoEn` todavía puede llegar. Pasado el plazo (o si el reloj retrocedió)
+ * se lo da por perdido: un hook de otro mod puede negar el temporizador, y entonces el cuadro nunca
+ * llega y la animación quedaría congelada hasta un reload.
  */
-let cuadroPendiente = false
+export const cuadroSigueEnCamino = (agendadoEn: number | null, ahora: number): boolean =>
+  agendadoEn !== null && ahora >= agendadoEn && ahora - agendadoEn < PLAZO_DE_UN_CUADRO_MS
+
+/**
+ * Cuándo se agendó el cuadro de la animación que está en camino. Cada dibujo de la vista grande agenda
+ * uno solo, aunque lo dibujen muchas veces seguidas. Es una variable del módulo: un reload la baja
+ * junto con los temporizadores del módulo viejo.
+ */
+let cuadroAgendadoEn: number | null = null
 
 /**
  * La animación se mantiene sola: dibujar la vista grande con agentes en curso agenda el próximo
  * cuadro, y ese cuadro la dibuja de nuevo. Sin la vista abierta o sin agentes nadie agenda nada,
  * así que una sesión quieta no despierta al motor.
  */
-const agendarCuadro = ($: EngineInterface) => {
-  if (cuadroPendiente) {
+const agendarCuadro = ($: EngineInterface, ahora: number) => {
+  if (cuadroSigueEnCamino(cuadroAgendadoEn, ahora)) {
     return
   }
 
-  cuadroPendiente = true
+  cuadroAgendadoEn = ahora
 
   try {
     $.clock.after(PASO_DE_ANIMACION_MS, () => {
-      cuadroPendiente = false
+      cuadroAgendadoEn = null
       void update($, cuadro, n => n + 1).catch(() => {
         // animar nunca debe romper nada: el próximo dibujo vuelve a agendar
       })
     })
   } catch {
-    cuadroPendiente = false
+    cuadroAgendadoEn = null
   }
 }
 
@@ -922,6 +948,13 @@ const retirarAgente = async ($: EngineInterface, id: string) => {
 
   await update($, agentes, lista => lista.filter(a => a.id !== id))
   olvidarActividad(id)
+
+  try {
+    // si el mismo agente vuelve (un mensaje lo reanuda), no debe volver ya desplegado
+    await update($, abierto, actual => (actual === id ? null : actual))
+  } catch {
+    // sin esto, a lo sumo vuelve desplegado
+  }
 }
 
 /** Un agente que da pasos sin figurar en el panel: se lo repone solo si adoptarAgente lo permite. */
@@ -1200,11 +1233,24 @@ const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
   }
 }
 
+/**
+ * Si ya se le pidió `/workflows` al motor y todavía no contestó. El motor encola un comando de un mod
+ * hasta que la sesión está libre, así que el botón puede tardar: sin esto se lo apretaría diez veces.
+ */
+let pidiendoWorkflows = false
+
 /** El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente. */
 const abrirWorkflows = async ($: EngineInterface) => {
+  if (pidiendoWorkflows) {
+    return
+  }
+
+  pidiendoWorkflows = true
+
   try {
+    await update($, aviso, () => 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)')
     const resultado = await $.command.run({ command: 'workflows' })
-    await update($, aviso, () => (resultado.text ? `/workflows: ${resultado.text}` : null))
+    await update($, aviso, () => (resultado.text ? recortar(`/workflows: ${resultado.text}`, 200) : null))
   } catch (error) {
     const motivo = error instanceof Error && error.message !== '' ? ` (${error.message})` : ''
 
@@ -1213,6 +1259,8 @@ const abrirWorkflows = async ($: EngineInterface) => {
     } catch {
       // sin aviso: no hay nada que reparar
     }
+  } finally {
+    pidiendoWorkflows = false
   }
 }
 
@@ -1465,7 +1513,7 @@ export const register: Register = (on, options) => {
     const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
 
     if (enCurso.length > 0) {
-      agendarCuadro($)
+      agendarCuadro($, ahora)
     }
 
     return (

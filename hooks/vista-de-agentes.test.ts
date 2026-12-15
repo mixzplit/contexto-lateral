@@ -12,7 +12,9 @@ import {
   LINEAS_DE_TEXTO,
   LLAMADAS_RECORDADAS,
   PASO_DE_ANIMACION_MS,
+  PLAZO_DE_UN_CUADRO_MS,
   RENGLON_DEL_TITULO_DE_TEXTO,
+  SIN_ACTIVIDAD,
   altoDeNodo,
   anchoDeTarjeta,
   aplanarArbol,
@@ -20,6 +22,7 @@ import {
   conLlamada,
   conPensando,
   conTexto,
+  cuadroSigueEnCamino,
   envolver,
   etiquetaDeAgente,
   finalDe,
@@ -198,6 +201,15 @@ describe('formato de la vista de agentes', () => {
     expect(anchoDeTarjeta(30, 5)).toBe(24)
   })
 
+  test('un cuadro agendado se da por perdido pasado el plazo o si el reloj retrocede', () => {
+    expect(cuadroSigueEnCamino(null, 1000)).toBe(false)
+    expect(cuadroSigueEnCamino(1000, 1000)).toBe(true)
+    expect(cuadroSigueEnCamino(1000, 1000 + PLAZO_DE_UN_CUADRO_MS - 1)).toBe(true)
+    // un hook ajeno pudo negar el temporizador: pasado el plazo se agenda otro en lugar de quedar congelado
+    expect(cuadroSigueEnCamino(1000, 1000 + PLAZO_DE_UN_CUADRO_MS)).toBe(false)
+    expect(cuadroSigueEnCamino(1000, 999)).toBe(false)
+  })
+
   test('la etiqueta distingue un workflow de un agente en segundo plano', () => {
     expect(etiquetaDeAgente(agente('a'))).toBe('')
     expect(etiquetaDeAgente(agente('a', { enSegundoPlano: true }))).toBe(' [2º plano]')
@@ -235,6 +247,14 @@ describe('actividad de los agentes', () => {
 
   test('el resumen de una llamada dice la herramienta y lo más claro de su entrada', () => {
     expect(resumenDeLlamada('Bash', { command: 'git   status\n' })).toBe('Bash: git status')
+    // el `cd <ruta> &&` con que los agentes empiezan un shell no tapa el comando de verdad
+    expect(resumenDeLlamada('Bash', { command: 'cd "C:/mi carpeta/proyecto" && git status' })).toBe('Bash: git status')
+    expect(resumenDeLlamada('PowerShell', { command: 'cd C:\\trabajo; Get-ChildItem' })).toBe('PowerShell: Get-ChildItem')
+    // un cd solo es el comando; y ese trato es solo de un shell
+    expect(resumenDeLlamada('Bash', { command: 'cd /tmp' })).toBe('Bash: cd /tmp')
+    expect(resumenDeLlamada('mcp__servidor__ejecutar', { command: 'cd /tmp && ls' })).toBe(
+      'mcp__servidor__ejecutar: cd /tmp && ls',
+    )
     expect(resumenDeLlamada('Read', { file_path: 'src/index.ts', limit: 20 })).toBe('Read: src/index.ts')
     // de un Grep importa más el patrón que la carpeta
     expect(resumenDeLlamada('Grep', { pattern: 'TODO', path: 'src' })).toBe('Grep: TODO')
@@ -246,8 +266,8 @@ describe('actividad de los agentes', () => {
   })
 
   test('la línea de actividad dice lo último que hizo el agente y cabe en la tarjeta', () => {
-    expect(lineaDeActividad(undefined, 30)).toBe('sin actividad todavía')
-    expect(lineaDeActividad(ACTIVIDAD_VACIA, 30)).toBe('sin actividad todavía')
+    expect(lineaDeActividad(undefined, 30)).toBe(SIN_ACTIVIDAD)
+    expect(lineaDeActividad(ACTIVIDAD_VACIA, 30)).toBe(SIN_ACTIVIDAD)
     expect(lineaDeActividad(conPensando(ACTIVIDAD_VACIA), 30)).toBe('… pensando')
     expect(lineaDeActividad(conLlamada(ACTIVIDAD_VACIA, 'Bash: git status'), 30)).toBe('▸ Bash: git status')
     expect(lineaDeActividad(conLlamada(ACTIVIDAD_VACIA, 'Bash: '.padEnd(100, 'x')), 30)).toHaveLength(30)
@@ -298,6 +318,11 @@ describe('actividad de los agentes', () => {
     expect(lleno.slice(1, 1 + LINEAS_DE_LLAMADAS)).toEqual(['Read: b', 'Grep: c', 'Edit: d'])
     expect(lleno.slice(RENGLON_DEL_TITULO_DE_TEXTO + 1)).toHaveLength(LINEAS_DE_TEXTO)
     expect(lleno.every(linea => linea.length <= 20)).toBe(true)
+
+    // con lo escrito hasta el tope de lo que se recuerda, la primera línea avisa que empezó antes
+    const cortado = lineasDeDetalle(conTexto(ACTIVIDAD_VACIA, 'palabra '.repeat(200)), 250)
+    expect(cortado[RENGLON_DEL_TITULO_DE_TEXTO + 1]?.startsWith('…')).toBe(true)
+    expect(lineasDeDetalle(conTexto(ACTIVIDAD_VACIA, 'poco texto'), 250)[RENGLON_DEL_TITULO_DE_TEXTO + 1]).toBe('poco texto')
   })
 })
 
@@ -332,7 +357,10 @@ describe('vista de agentes en el panel', () => {
       },
     })
 
-  /** El motor da un id por descripción; así cada test elige quién es quién. */
+  /**
+   * El motor da un id por descripción; así cada test elige quién es quién. Cada test usa ids propios:
+   * la actividad de los agentes vive en la memoria del módulo y puede compartirse entre tests.
+   */
   const conAgentes = (on: Parameters<typeof mock.clock>[0], ids: Record<string, string>) => {
     on('agent.spawn', (_$, e) => ({ model: 'claude-haiku-4-5', agentId: ids[e.description] ?? 'sin-id' }))
     on('agent.list', () => ({ value: [] }))
@@ -454,6 +482,71 @@ describe('vista de agentes en el panel', () => {
     await ui.unmount()
   })
 
+  test('solo se despliega la tarjeta pulsada, con sus guías a la altura; pulsar otra le pasa el detalle', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'primera': 'dos1', 'segunda': 'dos2' })
+    const deWorkflow = { runId: 'wf_abcdef123456', agentIndex: 1 }
+
+    await $.agent.spawn({ ...SPAWN, description: 'primera', workflow: deWorkflow })
+    await $.agent.spawn({ ...SPAWN, description: 'segunda', workflow: { ...deWorkflow, agentIndex: 2 } })
+
+    const ui = await montar($)
+    // una guía es un renglón de `│  `, `├─ `, `└─ ` o tres espacios (el detalle, en blanco, usa un espacio solo)
+    const guias = async () => (await ui.findAll({ type: 'Text', text: /^( {3}|│  |├─ |└─ )+$/ })).length
+    // la línea de la corrida ocupa 1 renglón y cada tarjeta, ALTO_DE_TARJETA
+    const plegadas = 1 + 2 * ALTO_DE_TARJETA
+
+    expect(await guias()).toBe(plegadas)
+
+    await ui.press({ key: 'nodo:dos1' })
+    expect(await ui.findAll({ type: 'Text', text: DETALLE })).toHaveLength(1)
+    // la tarjeta desplegada crece con su detalle y las guías crecen con ella; la otra sigue como estaba
+    expect(await guias()).toBe(plegadas + ALTO_DE_DETALLE)
+
+    await ui.press({ key: 'nodo:dos2' })
+    expect(await ui.findAll({ type: 'Text', text: DETALLE })).toHaveLength(1)
+    expect(await guias()).toBe(plegadas + ALTO_DE_DETALLE)
+
+    // otro clic en la desplegada la pliega
+    await ui.press({ key: 'nodo:dos2' })
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeUndefined()
+    expect(await guias()).toBe(plegadas)
+    await ui.unmount()
+  })
+
+  test('un clic en un agente de workflow limpia el aviso de un intento anterior', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'comun': 'lm1', 'trabajador': 'lm2' })
+    on('ui.view', () => ({ value: { deny: 'sin vista' } }))
+
+    await $.agent.spawn({ ...SPAWN, description: 'comun' })
+    await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+    const ui = await montar($)
+    await ui.press({ key: 'nodo:lm1' })
+    expect(await ui.find({ type: 'Text', text: /No se pudo abrir la transcripción/ })).toBeDefined()
+
+    await ui.press({ key: 'nodo:lm2' })
+    expect(await ui.find({ type: 'Text', text: /No se pudo abrir la transcripción/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('si ui.view falla en lugar de negar, la vista lo dice y despliega el detalle', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'comun': 'rj1' })
+    on('ui.view', () => {
+      throw new Error('se rompió')
+    })
+
+    await $.agent.spawn({ ...SPAWN, description: 'comun' })
+
+    const ui = await montar($)
+    await ui.press({ key: 'nodo:rj1' })
+    expect(await ui.find({ type: 'Text', text: 'No se pudo abrir la transcripción.' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeDefined()
+    await ui.unmount()
+  })
+
   test('un agente común cuya transcripción el motor abre no despliega nada', async ($, on) => {
     mock.clock(on)
     conAgentes(on, { 'comun': 'cm1' })
@@ -535,9 +628,65 @@ describe('vista de agentes en el panel', () => {
       const ui = await montar($)
       expect(await ui.find({ type: 'Text', text: '✎ Había una vez un faro junto al mar' })).toBeDefined()
 
+      // la frase está una vez, en la línea de actividad; al desplegar se suma la del detalle
+      expect(await ui.findAll({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toHaveLength(1)
       await ui.press({ key: 'nodo:es1' })
-      expect(await ui.find({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toBeDefined()
+      expect(await ui.findAll({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toHaveLength(2)
       await ui.unmount()
+    })
+
+    test('mientras el agente piensa, la tarjeta lo dice', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'pensador': 'pe1' })
+      on('turn.step', async function* (_$, e) {
+        yield { kind: 'thinking' as const, index: 0, text: 'hmm' }
+
+        return {
+          turnId: e.turnId,
+          index: e.index,
+          answer: '',
+          toolUses: [],
+          stopReason: 'end_turn' as const,
+          usage: USO,
+        }
+      })
+
+      await $.agent.spawn({ ...SPAWN, description: 'pensador' })
+      await paso($, 'pe1')
+
+      const ui = await montar($)
+      expect(await ui.find({ type: 'Text', text: '… pensando' })).toBeDefined()
+      await ui.unmount()
+    })
+
+    test('un agente que termina y vuelve con el mismo id arranca limpio: sin actividad y sin la tarjeta desplegada', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'volvedor': 'vo1' })
+      conTrozos(on, ['hola'])
+      on('classic.SubagentStop', () => ({}))
+      const deWorkflow = { runId: 'wf_abcdef123456', agentIndex: 1 }
+
+      await $.agent.spawn({ ...SPAWN, description: 'volvedor', workflow: deWorkflow })
+      await paso($, 'vo1')
+
+      const antes = await montar($)
+      await antes.press({ key: 'nodo:vo1' })
+      expect(await antes.find({ type: 'Text', text: '✎ hola' })).toBeDefined()
+      expect(await antes.find({ type: 'Text', text: DETALLE })).toBeDefined()
+      await antes.unmount()
+
+      await $.classic.SubagentStop({
+        stop_hook_active: false,
+        agent_id: 'vo1',
+        agent_transcript_path: '',
+        agent_type: 'general-purpose',
+      })
+      await $.agent.spawn({ ...SPAWN, description: 'volvedor', workflow: deWorkflow })
+
+      const despues = await montar($)
+      expect(await despues.find({ type: 'Text', text: SIN_ACTIVIDAD })).toBeDefined()
+      expect(await despues.find({ type: 'Text', text: DETALLE })).toBeUndefined()
+      await despues.unmount()
     })
 
     test('observar un paso no cambia lo que ve quien lo consume, sea de un agente o de la sesión principal', async ($, on) => {
@@ -576,7 +725,7 @@ describe('vista de agentes en el panel', () => {
       await ui.unmount()
     })
 
-    test('anotar la actividad nunca rompe la herramienta: la llamada sigue su camino', async ($, on) => {
+    test('la llamada de un agente que no tiene tarjeta pasa tal cual por el hook', async ($, on) => {
       mock.clock(on)
       on('tool.call', { tool: 'Bash' }, () => ({
         result: { stdout: 'listo', stderr: '', interrupted: false },
@@ -638,6 +787,57 @@ describe('vista de agentes en el panel', () => {
       const ui = await montar($)
       await ui.press({ key: 'abrir-workflows' })
       expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows desde acá/ })).toBeDefined()
+      await ui.unmount()
+    })
+
+    test('si el motor contesta con texto, la vista lo muestra pero recortado', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'trabajador': 'wk6' })
+      on('command.run', () => ({ text: 'x'.repeat(500) }))
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const ui = await montar($)
+      await ui.press({ key: 'abrir-workflows' })
+
+      const nota = await ui.find({ type: 'Text', text: /^\/workflows: x+/ })
+      expect(nota).toBeDefined()
+      expect(nota?.text.length).toBeLessThanOrEqual(200)
+      await ui.unmount()
+    })
+
+    test('mientras el motor no contesta, el botón avisa que está pidiendo y no encola otra vez', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'trabajador': 'wk7' })
+      let pedidos = 0
+      let soltar: () => void = () => {}
+      const espera = new Promise<void>(resolver => {
+        soltar = resolver
+      })
+      on('command.run', async () => {
+        pedidos += 1
+        await espera
+
+        return {}
+      })
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const ui = await montar($)
+      const primera = ui.press({ key: 'abrir-workflows' })
+      for (let i = 0; i < 50; i += 1) {
+        await Promise.resolve()
+      }
+
+      expect(await ui.find({ type: 'Text', text: /Pidiendo \/workflows/ })).toBeDefined()
+
+      // otra pulsación mientras el motor no contesta no encola un segundo pedido
+      await ui.press({ key: 'abrir-workflows' })
+      soltar()
+      await primera
+
+      expect(pedidos).toBe(1)
+      expect(await ui.find({ type: 'Text', text: /Pidiendo \/workflows/ })).toBeUndefined()
       await ui.unmount()
     })
   })
