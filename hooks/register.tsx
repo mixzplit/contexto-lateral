@@ -968,13 +968,23 @@ export const anchoDeTarjeta = (columnas: number, nivel: number): number =>
     Math.min(ANCHO_MAXIMO_DE_TARJETA, columnas - (nivel + 1) * ANCHO_DE_GUIA - 1),
   )
 
+/**
+ * Lo que la vista dice cuando el motor no deja abrir una transcripción. Un agente de un workflow no
+ * figura entre los que el motor sabe abrir («no agent under that id»): para él se indica dónde sí se
+ * ve, y la razón del motor queda a la vista por si algún día es otra.
+ */
+export const avisoDeTranscripcion = (deny: string, esWorkflow: boolean): string =>
+  esWorkflow
+    ? `Un agente de un workflow no se abre desde acá: usá /workflows (↑↓ y Enter) para ver su detalle. (Motor: ${deny})`
+    : `No se pudo abrir la transcripción: ${deny}`
+
 /** Pone la transcripción de un agente (o, sin id, la de la sesión principal) en la vista principal. */
-const abrirTranscripcion = async ($: EngineInterface, agentId?: string) => {
+const abrirTranscripcion = async ($: EngineInterface, agentId?: string, esWorkflow = false) => {
   try {
     const resultado = await $.ui.view(agentId === undefined ? {} : { agentId })
     // el aviso queda en la vista: un toast se pierde si no se mira justo entonces
     await update($, aviso, () =>
-      resultado.deny === undefined ? null : `No se pudo abrir la transcripción: ${resultado.deny}`,
+      resultado.deny === undefined ? null : avisoDeTranscripcion(resultado.deny, esWorkflow),
     )
   } catch {
     try {
@@ -1288,7 +1298,7 @@ export const register: Register = (on, options) => {
             return (
               <Box key={`fila:${nodo.clave}`}>
                 {margen}
-                <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id)}>
+                <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id, agente.esWorkflow)}>
                   <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
                     <Box>
                       <Text color={color} bold>

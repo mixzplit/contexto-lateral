@@ -9,6 +9,7 @@ import {
   anchoDeTarjeta,
   aplanarArbol,
   armarArbolDeAgentes,
+  avisoDeTranscripcion,
   etiquetaDeAgente,
   formatearDuracion,
   guiasDeNodo,
@@ -168,6 +169,15 @@ describe('formato de la vista de agentes', () => {
     expect(anchoDeTarjeta(30, 5)).toBe(24)
   })
 
+  test('el aviso de una transcripción negada manda a /workflows solo para un agente de workflow', () => {
+    expect(avisoDeTranscripcion('sin vista', false)).toBe('No se pudo abrir la transcripción: sin vista')
+
+    const deWorkflow = avisoDeTranscripcion('no agent under that id', true)
+    expect(deWorkflow).toContain('/workflows')
+    // la razón literal del motor se conserva: si algún día es otra, no se la disfraza
+    expect(deWorkflow).toContain('no agent under that id')
+  })
+
   test('la etiqueta distingue un workflow de un agente en segundo plano', () => {
     expect(etiquetaDeAgente(agente('a'))).toBe('')
     expect(etiquetaDeAgente(agente('a', { enSegundoPlano: true }))).toBe(' [2º plano]')
@@ -297,6 +307,20 @@ describe('vista de agentes en el panel', () => {
 
     await ui.press({ key: 'nodo:p1' })
     expect(await ui.find({ type: 'Text', text: 'No se pudo abrir la transcripción: sin vista' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('en un agente de workflow, la vista manda a /workflows y no a una transcripción que el motor no tiene', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'primero': 'w1' })
+    on('ui.view', () => ({ value: { deny: 'no agent under that id' } }))
+
+    await $.agent.spawn({ ...SPAWN, description: 'primero', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+    const ui = await montar($)
+    await ui.press({ key: 'nodo:w1' })
+    expect(await ui.find({ type: 'Text', text: /usá \/workflows/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /no agent under that id/ })).toBeDefined()
     await ui.unmount()
   })
 
