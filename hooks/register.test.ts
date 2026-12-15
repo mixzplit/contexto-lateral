@@ -68,7 +68,7 @@ const PROPS = {
   title: 'Contexto',
   isFocused: false,
   bodyColumns: 44,
-  placement: 'dock' as 'dock' | 'inline',
+  placement: 'dock' as 'dock' | 'inline' | 'full',
   scroll: { offset: 0, bodyRows: 40 },
   view: {},
 }
@@ -1193,7 +1193,12 @@ describe('agentes reanudados', () => {
         esWorkflow: false,
         tokens: 110_000,
         visto: 50_000,
+        padre: null,
+        corrida: null,
+        inicio: 50_000,
       })
+      // si la API dice quién lo lanzó, cuelga de ese agente
+      expect(adoptarAgente({ ...base, listado: { ...listado, parentId: 'p9' }, retirado: undefined })?.padre).toBe('p9')
       // con recuerdo: lo que se sabía de él
       expect(adoptarAgente({ ...base, listado, retirado })).toMatchObject({
         descripcion: 'revisar el diff',

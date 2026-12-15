@@ -34,6 +34,7 @@ const mcpConsultando = atom({ plugin: 'contexto-lateral', key: 'mcpConsultando' 
 const cambios = atom({ plugin: 'contexto-lateral', key: 'cambios' } as const, null)
 const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } as const, null)
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
+const cuadro = atom({ plugin: 'contexto-lateral', key: 'cuadro' } as const, 0)
 
 type Uso = {
   input_tokens: number
@@ -186,7 +187,7 @@ export const conRetirado = (
     },
   ].slice(-RETIRADOS_RECORDADOS)
 
-type AgenteListado = { description: string; type: string; status: string }
+type AgenteListado = { description: string; type: string; status: string; parentId?: string }
 
 /**
  * Un agente que da pasos sin estar en el panel y que la API todavía lista como vivo es uno terminado
@@ -220,6 +221,9 @@ export const adoptarAgente = (datos: {
     esWorkflow: false,
     tokens,
     visto: ahora,
+    padre: listado.parentId ?? null,
+    corrida: null,
+    inicio: ahora,
   }
 }
 
@@ -233,6 +237,160 @@ export const porcentajeDeAgente = (
   return agente.tokens === null || !ventana
     ? null
     : Math.min(100, Math.round((agente.tokens / ventana) * 100))
+}
+
+/** Cada cuánto avanza la animación de la vista de agentes. Solo late mientras hay agentes en curso. */
+export const PASO_DE_ANIMACION_MS = 200
+
+const RUEDA = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+/** El giro de la rueda de «trabajando» en un cuadro de la animación. */
+export const ruedaEnCuadro = (numero: number): string =>
+  RUEDA[((numero % RUEDA.length) + RUEDA.length) % RUEDA.length] ?? '⠋'
+
+/** `12s`, `3m 05s`, `1h 02m`. */
+export const formatearDuracion = (ms: number): string => {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const horas = Math.floor(total / 3600)
+  const minutos = Math.floor((total % 3600) / 60)
+  const segundos = total % 60
+
+  if (horas > 0) {
+    return `${horas}h ${dosDigitos(minutos)}m`
+  }
+
+  return minutos > 0 ? `${minutos}m ${dosDigitos(segundos)}s` : `${segundos}s`
+}
+
+export const etiquetaDeAgente = (agente: AgenteEnCurso): string =>
+  agente.esWorkflow ? ' [workflow]' : agente.enSegundoPlano ? ' [2º plano]' : ''
+
+/**
+ * Un nodo del grafo de agentes: un subagente o, sin id propio, el grupo de agentes que lanzó una
+ * corrida de workflow. `hijos` son los agentes que ese nodo lanzó a su vez.
+ */
+export type NodoDeAgente = {
+  clave: string
+  tipo: 'agente' | 'corrida'
+  agente: AgenteEnCurso | null
+  /** Solo en un nodo de corrida: el id de la corrida (`wf_…`). */
+  corrida: string | null
+  hijos: NodoDeAgente[]
+}
+
+const claveDeCorrida = (agente: AgenteEnCurso): string | null =>
+  agente.corrida || (agente.esWorkflow ? 'workflow' : null)
+
+/** Los hermanos de una misma corrida de workflow cuelgan de un nodo de corrida, puesto donde estaba el primero. */
+const nodosDe = (
+  agentes: ReadonlyArray<AgenteEnCurso>,
+  clavePadre: string,
+  construir: (agente: AgenteEnCurso) => NodoDeAgente,
+): NodoDeAgente[] => {
+  const nodos: NodoDeAgente[] = []
+  const corridas = new Map<string, NodoDeAgente>()
+
+  for (const agente of agentes) {
+    const corrida = claveDeCorrida(agente)
+
+    if (corrida === null) {
+      nodos.push(construir(agente))
+      continue
+    }
+
+    let grupo = corridas.get(corrida)
+
+    if (grupo === undefined) {
+      grupo = { clave: `${clavePadre}/corrida:${corrida}`, tipo: 'corrida', agente: null, corrida, hijos: [] }
+      corridas.set(corrida, grupo)
+      nodos.push(grupo)
+    }
+
+    grupo.hijos.push(construir(agente))
+  }
+
+  return nodos
+}
+
+/**
+ * El árbol de quién lanzó a quién. Un agente cuyo padre ya no figura (terminó) cuelga de la sesión
+ * principal, igual que uno guardado por una versión anterior, que no sabía quién lo lanzó.
+ */
+export const armarArbolDeAgentes = (lista: ReadonlyArray<AgenteEnCurso>): NodoDeAgente[] => {
+  const ids = new Set(lista.map(a => a.id))
+  const hijosDe = new Map<string, AgenteEnCurso[]>()
+  const raices: AgenteEnCurso[] = []
+
+  for (const agente of lista) {
+    const padre = agente.padre ?? null
+
+    if (padre !== null && padre !== agente.id && ids.has(padre)) {
+      hijosDe.set(padre, [...(hijosDe.get(padre) ?? []), agente])
+    } else {
+      raices.push(agente)
+    }
+  }
+
+  const visitados = new Set<string>()
+  const construir = (agente: AgenteEnCurso): NodoDeAgente => {
+    visitados.add(agente.id)
+    const hijos = (hijosDe.get(agente.id) ?? []).filter(h => !visitados.has(h.id))
+
+    return { clave: agente.id, tipo: 'agente', agente, corrida: null, hijos: nodosDe(hijos, agente.id, construir) }
+  }
+
+  const arbol = nodosDe(raices, 'raiz', construir)
+
+  // un ciclo de padres (A hijo de B y B hijo de A) los dejaría sin raíz: se los muestra igual
+  for (const agente of lista) {
+    if (!visitados.has(agente.id)) {
+      arbol.push(construir(agente))
+    }
+  }
+
+  return arbol
+}
+
+export type FilaDeArbol = {
+  nodo: NodoDeAgente
+  /** Por cada nivel de ancestros, si debajo siguen hermanos: ahí se dibuja la guía `│`. */
+  guias: boolean[]
+  esUltimo: boolean
+}
+
+/** El árbol en el orden en que se dibuja, con lo que cada fila necesita para trazar sus guías. */
+export const aplanarArbol = (raices: ReadonlyArray<NodoDeAgente>): FilaDeArbol[] => {
+  const filas: FilaDeArbol[] = []
+  const recorrer = (nodos: ReadonlyArray<NodoDeAgente>, guias: boolean[]) => {
+    nodos.forEach((nodo, posicion) => {
+      const esUltimo = posicion === nodos.length - 1
+      filas.push({ nodo, guias, esUltimo })
+      recorrer(nodo.hijos, [...guias, !esUltimo])
+    })
+  }
+
+  recorrer(raices, [])
+
+  return filas
+}
+
+/** Renglones que ocupa un nodo: la tarjeta de un agente (borde, dos líneas, borde) o la línea de una corrida. */
+export const altoDeNodo = (nodo: NodoDeAgente): number => (nodo.tipo === 'agente' ? 4 : 1)
+
+/** Lo que va a la izquierda de un nodo en cada uno de sus renglones: las guías de sus ancestros y su propio codo. */
+export const guiasDeNodo = (fila: FilaDeArbol): string[] => {
+  const alto = altoDeNodo(fila.nodo)
+  const codo = alto === 1 ? 0 : 1
+  const ancestros = fila.guias.map(sigue => (sigue ? '│  ' : '   ')).join('')
+
+  return Array.from({ length: alto }, (_, renglon) => {
+    if (renglon === codo) {
+      return `${ancestros}${fila.esUltimo ? '└─ ' : '├─ '}`
+    }
+
+    // antes del codo la línea baja desde el padre; después sigue solo si quedan hermanos
+    return `${ancestros}${renglon < codo || !fila.esUltimo ? '│  ' : '   '}`
+  })
 }
 
 /** Dónde se recuerdan, entre sesiones, las ventanas que el panel aprendió de cada modelo. */
@@ -510,6 +668,37 @@ const refrescarProyecto = async ($: EngineInterface) => {
   }
 }
 
+/**
+ * Si ya hay un cuadro de la animación esperando su turno. Cada dibujo de la vista grande agenda uno
+ * solo, aunque lo dibujen muchas veces seguidas. Es una variable del módulo: un reload la baja junto
+ * con los temporizadores del módulo viejo, así que no puede quedar trabada.
+ */
+let cuadroPendiente = false
+
+/**
+ * La animación se mantiene sola: dibujar la vista grande con agentes en curso agenda el próximo
+ * cuadro, y ese cuadro la dibuja de nuevo. Sin la vista abierta o sin agentes nadie agenda nada,
+ * así que una sesión quieta no despierta al motor.
+ */
+const agendarCuadro = ($: EngineInterface) => {
+  if (cuadroPendiente) {
+    return
+  }
+
+  cuadroPendiente = true
+
+  try {
+    $.clock.after(PASO_DE_ANIMACION_MS, () => {
+      cuadroPendiente = false
+      void update($, cuadro, n => n + 1).catch(() => {
+        // animar nunca debe romper nada: el próximo dibujo vuelve a agendar
+      })
+    })
+  } catch {
+    cuadroPendiente = false
+  }
+}
+
 const reconciliarAgentes = async ($: EngineInterface) => {
   try {
     const vivos = new Set((await $.agent.list()).map(a => a.id))
@@ -760,6 +949,32 @@ const marcarCambiosPorRevisar = async ($: EngineInterface) => {
   }
 }
 
+/** Con menos que esto la tarjeta de un agente no deja leer ni el modelo ni la descripción. */
+const ANCHO_MINIMO_DE_TARJETA = 24
+export const ANCHO_MAXIMO_DE_TARJETA = 60
+/** Lo que mide, a la izquierda de un nodo, cada nivel del árbol: la guía `│  ` o el codo `├─ `. */
+const ANCHO_DE_GUIA = 3
+
+/** El ancho de la tarjeta de un agente según las columnas que hay y lo que le quitan las guías de sus ancestros. */
+export const anchoDeTarjeta = (columnas: number, nivel: number): number =>
+  Math.max(
+    ANCHO_MINIMO_DE_TARJETA,
+    Math.min(ANCHO_MAXIMO_DE_TARJETA, columnas - (nivel + 1) * ANCHO_DE_GUIA - 1),
+  )
+
+/** Pone la transcripción de un agente (o, sin id, la de la sesión principal) en la vista principal. */
+const abrirTranscripcion = async ($: EngineInterface, agentId?: string) => {
+  try {
+    const resultado = await $.ui.view(agentId === undefined ? {} : { agentId })
+
+    if (resultado.deny !== undefined) {
+      await $.ui.toast(`No se pudo abrir la transcripción: ${resultado.deny}`)
+    }
+  } catch {
+    // el motor puede negarse (fuera del layout fullscreen, por ejemplo): no hay nada que reparar
+  }
+}
+
 export const ANCHO_DEL_PANEL = 44
 const ANCHO_MAXIMO_DE_LA_BARRA = 40
 
@@ -770,6 +985,11 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'contexto',
       description: 'Abre el panel lateral con el contexto, los modelos y los tokens',
+    })
+
+    await $.command.register({
+      name: 'agentes',
+      description: 'Abre la vista de agentes: quién lanzó a quién, en vivo',
     })
 
     void $.ui.open(ABRIR)
@@ -827,6 +1047,12 @@ export const register: Register = (on, options) => {
     return { text: `Panel de contexto abierto (${ancho} columnas).` }
   })
 
+  on('command.run', { command: 'agentes' }, async $ => {
+    await $.ui.open({ ...ABRIR, placement: 'full' })
+
+    return { text: 'Vista de agentes abierta. Esc vuelve al panel.' }
+  })
+
   on('session.measure', async ($, e, next) => {
     await update($, contexto, () => e.context)
 
@@ -842,6 +1068,7 @@ export const register: Register = (on, options) => {
 
     if (resultado.deny === undefined && resultado.agentId !== undefined) {
       const id = resultado.agentId
+      const ahora = await $.clock.now()
       const nuevo: AgenteEnCurso = {
         id,
         descripcion: e.description,
@@ -850,7 +1077,10 @@ export const register: Register = (on, options) => {
         enSegundoPlano: e.background,
         esWorkflow: e.workflow !== undefined,
         tokens: null,
-        visto: await $.clock.now(),
+        visto: ahora,
+        padre: e.parentAgentId ?? null,
+        corrida: e.workflow?.runId || null,
+        inicio: ahora,
       }
       await update($, agentes, lista => [...lista.filter(a => a.id !== id), nuevo])
     }
@@ -956,7 +1186,112 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANEL }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+
+    // La vista grande (el botón «Ver en grande» o /agentes): el árbol de quién lanzó a quién, en vivo.
+    if (e.props.placement === 'full') {
+      const enCurso: AgenteEnCurso[] = await read($, agentes)
+      const principal: string | null = await read($, modeloPrincipal)
+      const conocidas: Record<string, number> = await read($, ventanas)
+      // solo esta vista lee el cuadro: por eso la animación no redibuja el panel acoplado
+      const rueda = ruedaEnCuadro(await read($, cuadro))
+      const ahora = await $.clock.now()
+      const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
+      const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
+
+      if (enCurso.length > 0) {
+        agendarCuadro($)
+      }
+
+      return (
+        <Box key="vista-de-agentes" flexDirection="column">
+          <Box>
+            <Text color="claude" bold>
+              Agentes en vivo
+            </Text>
+            <Text dimColor>{` (${enCurso.length}) `}</Text>
+            {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
+          </Box>
+          <Text dimColor>{recortar('Tab y Enter, o un clic: ver la transcripción', columnas)}</Text>
+          <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+          <Text>{' '}</Text>
+          <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
+            {'● Sesión principal'}
+            {principal !== null && <Text dimColor>{` · ${modeloCorto(principal)}`}</Text>}
+          </Button>
+          {enCurso.length === 0 && <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>}
+          <Box key="arbol" flexDirection="column" overflowY="scroll">
+            {filas.map(fila => {
+              const { nodo } = fila
+              const guias = guiasDeNodo(fila)
+              const margen = (
+                <Box flexDirection="column">
+                  {guias.map((guia, renglon) => (
+                    <Text key={`${nodo.clave}:guia${renglon}`} dimColor>
+                      {guia}
+                    </Text>
+                  ))}
+                </Box>
+              )
+
+              if (nodo.tipo === 'corrida') {
+                const inicio = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
+                const nombre = nodo.corrida?.startsWith('wf_') ? ` ${nodo.corrida.slice(0, 11)}` : ''
+                const cantidad = `${nodo.hijos.length} agente${nodo.hijos.length === 1 ? '' : 's'}`
+
+                return (
+                  <Box key={`fila:${nodo.clave}`}>
+                    {margen}
+                    <Text color="warning" bold>{`⚙ workflow${nombre}`}</Text>
+                    <Text dimColor>{` · ${cantidad} · ${formatearDuracion(ahora - inicio)}`}</Text>
+                  </Box>
+                )
+              }
+
+              const agente = nodo.agente
+
+              if (agente === null) {
+                return null
+              }
+
+              const color = colorDeModelo(agente.modelo)
+              const ancho = anchoDeTarjeta(columnas, fila.guias.length)
+              const interior = ancho - 4
+              const pct = porcentajeDeAgente(agente, conocidas)
+              const titulo = `${rueda} ${modeloCorto(agente.modelo)}`
+              const detalle = `${etiquetaDeAgente(agente)} · ${formatearDuracion(ahora - (agente.inicio ?? agente.visto))}`
+              const cola =
+                agente.tokens === null
+                  ? ' · esperando'
+                  : ` · ${formatear(agente.tokens)}${pct === null ? '' : ` ${pct}%`}`
+
+              return (
+                <Box key={`fila:${nodo.clave}`}>
+                  {margen}
+                  <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id)}>
+                    <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
+                      <Box>
+                        <Text color={color} bold>
+                          {titulo}
+                        </Text>
+                        <Text dimColor>{recortar(detalle, Math.max(0, interior - titulo.length))}</Text>
+                      </Box>
+                      <Box>
+                        <Text wrap="truncate-end">
+                          {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - cola.length))}
+                        </Text>
+                        <Text dimColor>{cola}</Text>
+                      </Box>
+                    </Box>
+                  </Button>
+                </Box>
+              )
+            })}
+          </Box>
+        </Box>
+      )
+    }
+
     const ctx: Contexto | null = await read($, contexto)
     const lista: ModeloUsado[] = await read($, modelos)
     const texto: string | null = await read($, version)
@@ -1143,6 +1478,9 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
               </Box>
             )}
+            <Button key="ver-agentes" onPress={() => $.ui.open({ ...ABRIR, placement: 'full' })}>
+              Ver en grande
+            </Button>
           </Box>
         )}
 
