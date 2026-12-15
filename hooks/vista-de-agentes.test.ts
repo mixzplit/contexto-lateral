@@ -189,12 +189,13 @@ describe('vista de agentes en el panel', () => {
     fork: false,
   }
 
+  /** Sin `placement`, la vista de agentes (su propio panel); con `'dock'`, el panel lateral. */
   const montar = ($: Engine, placement: 'dock' | 'full' = 'full') =>
     $.ui.mount({
       plugin: 'contexto-lateral',
       surface: 'terminal',
       component: 'Pane',
-      requestId: 'contexto-lateral',
+      requestId: placement === 'full' ? 'contexto-lateral-agentes' : 'contexto-lateral',
       props: {
         title: 'Contexto',
         isFocused: false,
@@ -284,22 +285,36 @@ describe('vista de agentes en el panel', () => {
     await ui.unmount()
   })
 
-  test('si el motor no deja abrir la transcripción, lo avisa en lugar de callar', async ($, on) => {
+  test('si el motor no deja abrir la transcripción, la vista lo dice con la razón del motor', async ($, on) => {
     mock.clock(on)
     conAgentes(on, { 'agente padre': 'p1' })
-    const avisos: unknown[] = []
     on('ui.view', () => ({ value: { deny: 'sin vista' } }))
-    on('ui.toast', (_$, e) => {
-      avisos.push(e)
 
-      return { value: undefined }
-    })
+    await $.agent.spawn({ ...SPAWN, description: 'agente padre' })
+
+    const ui = await montar($)
+    expect(await ui.find({ type: 'Text', text: /No se pudo abrir/ })).toBeUndefined()
+
+    await ui.press({ key: 'nodo:p1' })
+    expect(await ui.find({ type: 'Text', text: 'No se pudo abrir la transcripción: sin vista' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('el aviso se va cuando una transcripción sí se abre', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'agente padre': 'p1' })
+    let niega = true
+    on('ui.view', () => ({ value: niega ? { deny: 'sin vista' } : {} }))
 
     await $.agent.spawn({ ...SPAWN, description: 'agente padre' })
 
     const ui = await montar($)
     await ui.press({ key: 'nodo:p1' })
-    expect(JSON.stringify(avisos)).toContain('sin vista')
+    expect(await ui.find({ type: 'Text', text: /No se pudo abrir/ })).toBeDefined()
+
+    niega = false
+    await ui.press({ key: 'nodo:p1' })
+    expect(await ui.find({ type: 'Text', text: /No se pudo abrir/ })).toBeUndefined()
     await ui.unmount()
   })
 
@@ -322,8 +337,50 @@ describe('vista de agentes en el panel', () => {
     const ui = await montar($, 'dock')
     expect(await ui.find({ type: 'Button', text: 'Ver en grande' })).toBeDefined()
     await ui.press({ key: 'ver-agentes' })
-    expect(pedidos.at(-1)).toMatchObject({ id: 'contexto-lateral', placement: 'full' })
+    // Esc cierra la vista: no queda un panel sentado a ventana completa
+    expect(pedidos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full', closeOnEscape: true })
     await ui.unmount()
+  })
+
+  test('el panel lateral nunca se pide a ventana completa: un clic en él no debe reabrir la vista grande', async ($, on) => {
+    const pedidos: Array<{ id: string; placement?: string }> = []
+    on('env.get', () => ({ value: undefined }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('command.register', () => ({ value: { command: 'contexto' } }))
+    on('ui.open', (_$, e) => {
+      pedidos.push(e)
+
+      return { value: { isPlaced: true } }
+    })
+    mock.clock(on)
+    conAgentes(on, { 'agente padre': 'p1' })
+
+    await $.session.start({ cwd: 'C:\\trabajo\\mi-proyecto', surface: 'terminal', isInteractive: true })
+    await $.agent.spawn({ ...SPAWN, description: 'agente padre' })
+    await $.command.run({
+      command: 'contexto',
+      args: '',
+      origin: ORIGEN,
+      presentation: { columns: 200, isFullscreen: true },
+    })
+    await $.command.run({
+      command: 'agentes',
+      args: '',
+      origin: ORIGEN,
+      presentation: { columns: 200, isFullscreen: true },
+    })
+
+    const ui = await montar($, 'dock')
+    await ui.press({ key: 'ver-agentes' })
+    await ui.unmount()
+
+    const delLateral = pedidos.filter(p => p.id === 'contexto-lateral')
+    const delasAgentes = pedidos.filter(p => p.id === 'contexto-lateral-agentes')
+
+    expect(delLateral.length).toBeGreaterThan(0)
+    expect(delLateral.every(p => p.placement === undefined)).toBe(true)
+    expect(delasAgentes.length).toBe(2)
+    expect(delasAgentes.every(p => p.placement === 'full')).toBe(true)
   })
 
   test('/agentes abre el panel en vista grande', async ($, on) => {
@@ -341,7 +398,7 @@ describe('vista de agentes en el panel', () => {
       presentation: { columns: 200, isFullscreen: true },
     })
 
-    expect(pedidos[0]).toMatchObject({ id: 'contexto-lateral', placement: 'full' })
+    expect(pedidos[0]).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full', closeOnEscape: true })
   })
 
   test('la vista grande avanza sola mientras hay agentes', async ($, on) => {

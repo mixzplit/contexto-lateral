@@ -16,6 +16,11 @@ import type {
 } from '../types'
 
 const PANEL = 'contexto-lateral'
+/**
+ * La vista de agentes es un panel aparte del lateral: el motor recuerda que un panel se pidió a ventana
+ * completa y un clic en él lo vuelve a abrir así, o sea que cualquier clic en la barra lateral la reabriría.
+ */
+const PANEL_DE_AGENTES = 'contexto-lateral-agentes'
 
 const contexto = atom({ plugin: 'contexto-lateral', key: 'contexto' } as const, null)
 const modelos = atom({ plugin: 'contexto-lateral', key: 'modelos' } as const, [])
@@ -35,6 +40,7 @@ const cambios = atom({ plugin: 'contexto-lateral', key: 'cambios' } as const, nu
 const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } as const, null)
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
 const cuadro = atom({ plugin: 'contexto-lateral', key: 'cuadro' } as const, 0)
+const aviso = atom({ plugin: 'contexto-lateral', key: 'aviso' } as const, null)
 
 type Uso = {
   input_tokens: number
@@ -966,12 +972,16 @@ export const anchoDeTarjeta = (columnas: number, nivel: number): number =>
 const abrirTranscripcion = async ($: EngineInterface, agentId?: string) => {
   try {
     const resultado = await $.ui.view(agentId === undefined ? {} : { agentId })
-
-    if (resultado.deny !== undefined) {
-      await $.ui.toast(`No se pudo abrir la transcripción: ${resultado.deny}`)
-    }
+    // el aviso queda en la vista: un toast se pierde si no se mira justo entonces
+    await update($, aviso, () =>
+      resultado.deny === undefined ? null : `No se pudo abrir la transcripción: ${resultado.deny}`,
+    )
   } catch {
-    // el motor puede negarse (fuera del layout fullscreen, por ejemplo): no hay nada que reparar
+    try {
+      await update($, aviso, () => 'No se pudo abrir la transcripción.')
+    } catch {
+      // sin aviso: no hay nada que reparar
+    }
   }
 }
 
@@ -979,6 +989,14 @@ export const ANCHO_DEL_PANEL = 44
 const ANCHO_MAXIMO_DE_LA_BARRA = 40
 
 const ABRIR = { id: PANEL, title: 'Contexto', columns: ANCHO_DEL_PANEL } as const
+
+/** Esc cierra la vista de agentes en lugar de dejarla sentada en el lateral. */
+const ABRIR_VISTA_GRANDE = {
+  id: PANEL_DE_AGENTES,
+  title: 'Agentes',
+  placement: 'full',
+  closeOnEscape: true,
+} as const
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
@@ -1048,7 +1066,7 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'agentes' }, async $ => {
-    await $.ui.open({ ...ABRIR, placement: 'full' })
+    await $.ui.open(ABRIR_VISTA_GRANDE)
 
     return { text: 'Vista de agentes abierta. Esc vuelve al panel.' }
   })
@@ -1185,112 +1203,117 @@ export const register: Register = (on, options) => {
     return resultado
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANEL }, async ($, e) => {
+  // La vista de agentes (el botón «Ver en grande» o /agentes), en un panel propio que se abre a ventana
+  // completa y se cierra con Esc: el árbol de quién lanzó a quién, en vivo.
+  on('ui.render', { component: 'Pane', requestId: PANEL_DE_AGENTES }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
 
-    // La vista grande (el botón «Ver en grande» o /agentes): el árbol de quién lanzó a quién, en vivo.
-    if (e.props.placement === 'full') {
-      const enCurso: AgenteEnCurso[] = await read($, agentes)
-      const principal: string | null = await read($, modeloPrincipal)
-      const conocidas: Record<string, number> = await read($, ventanas)
-      // solo esta vista lee el cuadro: por eso la animación no redibuja el panel acoplado
-      const rueda = ruedaEnCuadro(await read($, cuadro))
-      const ahora = await $.clock.now()
-      const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
-      const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
+    const enCurso: AgenteEnCurso[] = await read($, agentes)
+    const principal: string | null = await read($, modeloPrincipal)
+    const conocidas: Record<string, number> = await read($, ventanas)
+    // solo esta vista lee el cuadro: por eso la animación no redibuja el panel acoplado
+    const rueda = ruedaEnCuadro(await read($, cuadro))
+    const nota: string | null = await read($, aviso)
+    const ahora = await $.clock.now()
+    const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
+    const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
 
-      if (enCurso.length > 0) {
-        agendarCuadro($)
-      }
+    if (enCurso.length > 0) {
+      agendarCuadro($)
+    }
 
-      return (
-        <Box key="vista-de-agentes" flexDirection="column">
-          <Box>
-            <Text color="claude" bold>
-              Agentes en vivo
-            </Text>
-            <Text dimColor>{` (${enCurso.length}) `}</Text>
-            {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
-          </Box>
-          <Text dimColor>{recortar('Tab y Enter, o un clic: ver la transcripción', columnas)}</Text>
-          <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
-          <Text>{' '}</Text>
-          <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
-            {'● Sesión principal'}
-            {principal !== null && <Text dimColor>{` · ${modeloCorto(principal)}`}</Text>}
-          </Button>
-          {enCurso.length === 0 && <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>}
-          <Box key="arbol" flexDirection="column" overflowY="scroll">
-            {filas.map(fila => {
-              const { nodo } = fila
-              const guias = guiasDeNodo(fila)
-              const margen = (
-                <Box flexDirection="column">
-                  {guias.map((guia, renglon) => (
-                    <Text key={`${nodo.clave}:guia${renglon}`} dimColor>
-                      {guia}
-                    </Text>
-                  ))}
-                </Box>
-              )
+    return (
+      <Box key="vista-de-agentes" flexDirection="column">
+        <Box>
+          <Text color="claude" bold>
+            Agentes en vivo
+          </Text>
+          <Text dimColor>{` (${enCurso.length}) `}</Text>
+          {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
+        </Box>
+        <Text dimColor>{recortar('Tab y Enter, o un clic: ver la transcripción', columnas)}</Text>
+        <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+        {nota !== null && <Text color="warning">{nota}</Text>}
+        <Text>{' '}</Text>
+        <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
+          {'● Sesión principal'}
+          {principal !== null && <Text dimColor>{` · ${modeloCorto(principal)}`}</Text>}
+        </Button>
+        {enCurso.length === 0 && <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>}
+        <Box key="arbol" flexDirection="column" overflowY="scroll">
+          {filas.map(fila => {
+            const { nodo } = fila
+            const guias = guiasDeNodo(fila)
+            const margen = (
+              <Box flexDirection="column">
+                {guias.map((guia, renglon) => (
+                  <Text key={`${nodo.clave}:guia${renglon}`} dimColor>
+                    {guia}
+                  </Text>
+                ))}
+              </Box>
+            )
 
-              if (nodo.tipo === 'corrida') {
-                const inicio = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
-                const nombre = nodo.corrida?.startsWith('wf_') ? ` ${nodo.corrida.slice(0, 11)}` : ''
-                const cantidad = `${nodo.hijos.length} agente${nodo.hijos.length === 1 ? '' : 's'}`
-
-                return (
-                  <Box key={`fila:${nodo.clave}`}>
-                    {margen}
-                    <Text color="warning" bold>{`⚙ workflow${nombre}`}</Text>
-                    <Text dimColor>{` · ${cantidad} · ${formatearDuracion(ahora - inicio)}`}</Text>
-                  </Box>
-                )
-              }
-
-              const agente = nodo.agente
-
-              if (agente === null) {
-                return null
-              }
-
-              const color = colorDeModelo(agente.modelo)
-              const ancho = anchoDeTarjeta(columnas, fila.guias.length)
-              const interior = ancho - 4
-              const pct = porcentajeDeAgente(agente, conocidas)
-              const titulo = `${rueda} ${modeloCorto(agente.modelo)}`
-              const detalle = `${etiquetaDeAgente(agente)} · ${formatearDuracion(ahora - (agente.inicio ?? agente.visto))}`
-              const cola =
-                agente.tokens === null
-                  ? ' · esperando'
-                  : ` · ${formatear(agente.tokens)}${pct === null ? '' : ` ${pct}%`}`
+            if (nodo.tipo === 'corrida') {
+              const inicio = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
+              const nombre = nodo.corrida?.startsWith('wf_') ? ` ${nodo.corrida.slice(0, 11)}` : ''
+              const cantidad = `${nodo.hijos.length} agente${nodo.hijos.length === 1 ? '' : 's'}`
 
               return (
                 <Box key={`fila:${nodo.clave}`}>
                   {margen}
-                  <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id)}>
-                    <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
-                      <Box>
-                        <Text color={color} bold>
-                          {titulo}
-                        </Text>
-                        <Text dimColor>{recortar(detalle, Math.max(0, interior - titulo.length))}</Text>
-                      </Box>
-                      <Box>
-                        <Text wrap="truncate-end">
-                          {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - cola.length))}
-                        </Text>
-                        <Text dimColor>{cola}</Text>
-                      </Box>
-                    </Box>
-                  </Button>
+                  <Text color="warning" bold>{`⚙ workflow${nombre}`}</Text>
+                  <Text dimColor>{` · ${cantidad} · ${formatearDuracion(ahora - inicio)}`}</Text>
                 </Box>
               )
-            })}
-          </Box>
+            }
+
+            const agente = nodo.agente
+
+            if (agente === null) {
+              return null
+            }
+
+            const color = colorDeModelo(agente.modelo)
+            const ancho = anchoDeTarjeta(columnas, fila.guias.length)
+            const interior = ancho - 4
+            const pct = porcentajeDeAgente(agente, conocidas)
+            const titulo = `${rueda} ${modeloCorto(agente.modelo)}`
+            const detalle = `${etiquetaDeAgente(agente)} · ${formatearDuracion(ahora - (agente.inicio ?? agente.visto))}`
+            const cola =
+              agente.tokens === null
+                ? ' · esperando'
+                : ` · ${formatear(agente.tokens)}${pct === null ? '' : ` ${pct}%`}`
+
+            return (
+              <Box key={`fila:${nodo.clave}`}>
+                {margen}
+                <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id)}>
+                  <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
+                    <Box>
+                      <Text color={color} bold>
+                        {titulo}
+                      </Text>
+                      <Text dimColor>{recortar(detalle, Math.max(0, interior - titulo.length))}</Text>
+                    </Box>
+                    <Box>
+                      <Text wrap="truncate-end">
+                        {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - cola.length))}
+                      </Text>
+                      <Text dimColor>{cola}</Text>
+                    </Box>
+                  </Box>
+                </Button>
+              </Box>
+            )
+          })}
         </Box>
-      )
-    }
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANEL }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
 
     const ctx: Contexto | null = await read($, contexto)
     const lista: ModeloUsado[] = await read($, modelos)
@@ -1478,7 +1501,7 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
               </Box>
             )}
-            <Button key="ver-agentes" onPress={() => $.ui.open({ ...ABRIR, placement: 'full' })}>
+            <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
               Ver en grande
             </Button>
           </Box>

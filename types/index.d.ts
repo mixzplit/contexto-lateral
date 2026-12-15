@@ -98,6 +98,7 @@ declare module 'claude-code' {
       baseDeCambios: BaseDeCambios | null
       cambiosPorRevisar: boolean
       cuadro: number
+      aviso: string | null
     }
   }
 }
