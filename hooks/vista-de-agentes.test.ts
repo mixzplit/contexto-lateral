@@ -755,12 +755,19 @@ describe('vista de agentes en el panel', () => {
       await con.unmount()
     })
 
-    test('el botón pide al motor el comando /workflows', async ($, on) => {
+    test('el botón cierra la vista de agentes y después le pide al motor el comando /workflows', async ($, on) => {
       mock.clock(on)
       conAgentes(on, { 'trabajador': 'wk4' })
+      const orden: string[] = []
       const pedidos: Array<{ command: string; args: string }> = []
+      on('ui.close', (_$, e) => {
+        orden.push(`cerrar ${e.id}`)
+
+        return { value: undefined }
+      })
       on('command.run', (_$, e) => {
         pedidos.push(e)
+        orden.push(`pedir ${e.command}`)
 
         return {}
       })
@@ -771,13 +778,43 @@ describe('vista de agentes en el panel', () => {
       await ui.press({ key: 'abrir-workflows' })
       expect(pedidos).toHaveLength(1)
       expect(pedidos[0]).toMatchObject({ command: 'workflows', args: '' })
+      // la vista de workflows del motor se dibuja debajo de la nuestra: si no se cierra antes, la tapa
+      expect(orden).toEqual(['cerrar contexto-lateral-agentes', 'pedir workflows'])
       expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows/ })).toBeUndefined()
       await ui.unmount()
     })
 
-    test('si el motor no puede abrirlo, la vista lo dice en lugar de callar', async ($, on) => {
+    test('si no se puede cerrar la vista, el comando se pide igual', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'trabajador': 'wk8' })
+      let pedidos = 0
+      on('ui.close', () => {
+        throw new Error('no se pudo cerrar')
+      })
+      on('command.run', () => {
+        pedidos += 1
+
+        return {}
+      })
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const ui = await montar($)
+      await ui.press({ key: 'abrir-workflows' })
+      expect(pedidos).toBe(1)
+      await ui.unmount()
+    })
+
+    test('si el motor no puede abrirlo, reabre la vista con el motivo en lugar de callar', async ($, on) => {
       mock.clock(on)
       conAgentes(on, { 'trabajador': 'wk5' })
+      const abiertos: Array<{ id: string; placement?: string }> = []
+      on('ui.close', () => ({ value: undefined }))
+      on('ui.open', (_$, e) => {
+        abiertos.push(e)
+
+        return { value: { isPlaced: true } }
+      })
       on('command.run', () => {
         throw new Error('no existe')
       })
@@ -787,6 +824,8 @@ describe('vista de agentes en el panel', () => {
       const ui = await montar($)
       await ui.press({ key: 'abrir-workflows' })
       expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows desde acá/ })).toBeDefined()
+      // la vista se había cerrado para dejar ver /workflows: sin él, se la vuelve a abrir para mostrar el motivo
+      expect(abiertos.at(-1)).toMatchObject({ id: 'contexto-lateral-agentes', placement: 'full' })
       await ui.unmount()
     })
 

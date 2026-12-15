@@ -1239,7 +1239,22 @@ const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
  */
 let pidiendoWorkflows = false
 
-/** El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente. */
+/**
+ * Cierra la vista de agentes. La vista de workflows del motor se dibuja debajo de la nuestra, que a
+ * ventana completa la tapa: hay que cerrarla para que se vea.
+ */
+const cerrarVistaDeAgentes = async ($: EngineInterface) => {
+  try {
+    await $.ui.close({ id: PANEL_DE_AGENTES })
+  } catch {
+    // si no se pudo cerrar, el comando se pide igual
+  }
+}
+
+/**
+ * El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente.
+ * Cierra antes nuestra vista; si el motor no puede abrir `/workflows`, la reabre con el motivo.
+ */
 const abrirWorkflows = async ($: EngineInterface) => {
   if (pidiendoWorkflows) {
     return
@@ -1249,6 +1264,7 @@ const abrirWorkflows = async ($: EngineInterface) => {
 
   try {
     await update($, aviso, () => 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)')
+    await cerrarVistaDeAgentes($)
     const resultado = await $.command.run({ command: 'workflows' })
     await update($, aviso, () => (resultado.text ? recortar(`/workflows: ${resultado.text}`, 200) : null))
   } catch (error) {
@@ -1256,6 +1272,8 @@ const abrirWorkflows = async ($: EngineInterface) => {
 
     try {
       await update($, aviso, () => recortar(`No se pudo abrir /workflows desde acá.${motivo}`, 200))
+      // la vista ya se cerró: se la reabre para que diga por qué no se pudo
+      await $.ui.open(ABRIR_VISTA_GRANDE)
     } catch {
       // sin aviso: no hay nada que reparar
     }
