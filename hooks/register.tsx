@@ -443,6 +443,22 @@ export const conLlamada = (actividad: ActividadDeAgente, llamada: string): Activ
 /** Los campos de la entrada de una herramienta que mejor dicen qué hace, del más al menos útil. */
 const CAMPOS_DE_LLAMADA = ['command', 'pattern', 'file_path', 'path', 'url', 'query', 'description', 'prompt']
 
+/**
+ * Una ruta que no entra se queda con sus dos últimos tramos (`…/hooks/register.tsx`): lo que importa
+ * de un archivo es cuál es, no en qué carpeta de la máquina está.
+ */
+export const acortarRuta = (ruta: string, maximo = 40): string => {
+  const limpia = ruta.replace(/\\/g, '/')
+
+  if (limpia.length <= maximo) {
+    return limpia
+  }
+
+  const final = limpia.split('/').filter(tramo => tramo !== '').slice(-2).join('/')
+
+  return final.length < limpia.length ? `…/${final}` : limpia
+}
+
 /** `Bash: git status`, `Read: src/index.ts`: el nombre de la herramienta y lo que la entrada tenga de más claro. */
 export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<string, unknown>>): string => {
   // un shell casi siempre empieza con `cd <ruta> &&`, que se come el ancho y tapa el comando de verdad
@@ -451,7 +467,8 @@ export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<s
       ? etiquetaDeShell(entrada.command, typeof entrada.description === 'string' ? entrada.description : '')
       : ''
   const campo = CAMPOS_DE_LLAMADA.find(nombre => typeof entrada[nombre] === 'string' && entrada[nombre] !== '')
-  const generico = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+  const valor = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+  const generico = campo === 'file_path' || campo === 'path' ? acortarRuta(valor) : valor
   const detalle = deShell !== '' ? deShell : generico
 
   return recortar(detalle === '' ? herramienta : `${herramienta}: ${detalle}`, 80)
@@ -492,12 +509,19 @@ export const COLOR_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
   esperando: 'subtle',
 }
 
+/**
+ * Íconos de un solo ancho y sin versión emoji. `✎` (U+270E) y `⚙` (U+2699) los dibuja a doble ancho
+ * la terminal del dueño, como emoji, y se comen el espacio que sigue (verificado en sus capturas).
+ */
 export const ICONO_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
-  escribiendo: '✎',
+  escribiendo: '≡',
   herramienta: '▸',
   pensando: '…',
   esperando: '·',
 }
+
+/** El rombo (◊, de la tabla clásica de Windows) marca la línea de una corrida de workflow. */
+export const ICONO_DE_CORRIDA = '◊'
 
 const ORDEN_DE_ESTADOS: readonly EstadoDeAgente[] = ['escribiendo', 'herramienta', 'pensando', 'esperando']
 
@@ -1337,6 +1361,12 @@ const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
   }
 }
 
+/** El aviso mientras se espera a que el motor abra `/workflows`. */
+export const AVISO_DE_PEDIDO = 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)'
+
+/** Cuánto se deja ese aviso: el motor suele abrir su vista enseguida, así que no puede quedarse pegado. */
+export const PLAZO_DEL_AVISO_DE_PEDIDO_MS = 4000
+
 /**
  * Si ya se le pidió `/workflows` al motor y todavía no contestó. El motor encola un comando de un mod
  * hasta que la sesión está libre, así que el botón puede tardar: sin esto se lo apretaría diez veces.
@@ -1374,7 +1404,20 @@ const abrirWorkflows = async ($: EngineInterface) => {
   pidiendoWorkflows = true
 
   try {
-    await update($, aviso, () => 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)')
+    await update($, aviso, () => AVISO_DE_PEDIDO)
+
+    try {
+      // el motor abre su vista sin avisar y su comando puede seguir pendiente mientras esa vista está
+      // abierta (el dueño la vio abrirse con el aviso todavía puesto): pasado el plazo el aviso se baja solo
+      $.clock.after(PLAZO_DEL_AVISO_DE_PEDIDO_MS, () => {
+        void update($, aviso, actual => (actual === AVISO_DE_PEDIDO ? null : actual)).catch(() => {
+          // sin esto, el aviso se baja con la respuesta del motor
+        })
+      })
+    } catch {
+      // sin temporizador, el aviso se baja con la respuesta del motor
+    }
+
     await dejarLaVentana($)
     const resultado = await $.command.run({ command: 'workflows' })
     await update($, aviso, () => (resultado.text ? recortar(`/workflows: ${resultado.text}`, 200) : null))
@@ -1745,7 +1788,7 @@ export const register: Register = (on, options) => {
               return (
                 <Box key={`fila:${nodo.clave}`}>
                   {margen}
-                  <Text color="warning" bold inverse>{` ⚙ workflow${nombre} `}</Text>
+                  <Text color="warning" bold inverse>{` ${ICONO_DE_CORRIDA} workflow${nombre} `}</Text>
                   <Text dimColor>{` ${cantidad} · ${formatearDuracion(ahora - desde)} `}</Text>
                   {puntos.map((estado, punto) => (
                     <Text key={`${nodo.clave}:punto${punto}`} color={COLOR_DE_ESTADO[estado]}>

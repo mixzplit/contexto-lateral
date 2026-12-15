@@ -12,7 +12,10 @@ import {
   COLA_DE_TEXTO,
   COLOR_DE_ESTADO,
   CUADROS_POR_RENGLON_DEL_PULSO,
+  AVISO_DE_PEDIDO,
+  ICONO_DE_CORRIDA,
   ICONO_DE_ESTADO,
+  PLAZO_DEL_AVISO_DE_PEDIDO_MS,
   LINEAS_DE_LLAMADAS,
   LINEAS_DE_TEXTO,
   LLAMADAS_RECORDADAS,
@@ -22,6 +25,7 @@ import {
   SIN_ACTIVIDAD,
   altoDeNodo,
   anchoDeTarjeta,
+  acortarRuta,
   aplanarArbol,
   armarArbolDeAgentes,
   cargaDeAgente,
@@ -211,6 +215,18 @@ describe('formato de la vista de agentes', () => {
     expect(anchoDeTarjeta(30, 5)).toBe(24)
   })
 
+  test('acortar una ruta deja los dos últimos tramos y no toca lo que ya entra', () => {
+    expect(acortarRuta('src/index.ts')).toBe('src/index.ts')
+    // las barras invertidas de Windows se vuelven barras, y una ruta que ya entra no se acorta
+    expect(acortarRuta('C:\\a\\b\\c\\hooks\\register.tsx')).toBe('C:/a/b/c/hooks/register.tsx')
+    expect(acortarRuta('C:\\a\\b\\c\\d\\e\\hooks\\register.tsx', 20)).toBe('…/hooks/register.tsx')
+    expect(acortarRuta('/home/persona/proyecto/hooks/register.tsx', 20)).toBe('…/hooks/register.tsx')
+    // si quedarse con dos tramos no ahorra nada, se deja como está
+    expect(acortarRuta('carpeta-larga/archivo-largo.tsx', 10)).toBe('carpeta-larga/archivo-largo.tsx')
+    // el límite es del llamador
+    expect(acortarRuta('uno/dos/tres', 5)).toBe('…/dos/tres')
+  })
+
   test('un cuadro agendado se da por perdido pasado el plazo o si el reloj retrocede', () => {
     expect(cuadroSigueEnCamino(null, 1000)).toBe(false)
     expect(cuadroSigueEnCamino(1000, 1000)).toBe(true)
@@ -266,6 +282,11 @@ describe('actividad de los agentes', () => {
       'mcp__servidor__ejecutar: cd /tmp && ls',
     )
     expect(resumenDeLlamada('Read', { file_path: 'src/index.ts', limit: 20 })).toBe('Read: src/index.ts')
+    // una ruta larga se queda con lo que identifica al archivo; una corta, tal cual
+    expect(resumenDeLlamada('Read', { file_path: 'C:\\trabajo\\mi proyecto\\ClaudeMods\\hooks\\register.tsx' })).toBe(
+      'Read: …/hooks/register.tsx',
+    )
+    expect(resumenDeLlamada('Glob', { path: 'src\\hooks' })).toBe('Glob: src/hooks')
     // de un Grep importa más el patrón que la carpeta
     expect(resumenDeLlamada('Grep', { pattern: 'TODO', path: 'src' })).toBe('Grep: TODO')
     expect(resumenDeLlamada('mcp__servidor__ping', {})).toBe('mcp__servidor__ping')
@@ -288,7 +309,7 @@ describe('actividad de los agentes', () => {
     )
     expect(escribiendo).toHaveLength(20)
     // se ve el final, que es lo más nuevo
-    expect(escribiendo.startsWith('✎ …')).toBe(true)
+    expect(escribiendo.startsWith('≡ …')).toBe(true)
     expect(escribiendo.endsWith('y sigue')).toBe(true)
   })
 
@@ -352,6 +373,19 @@ describe('diseño de la vista de agentes', () => {
     expect(new Set(estados.map(e => COLOR_DE_ESTADO[e])).size).toBe(4)
   })
 
+  test('los íconos no salen de los bloques que la terminal dibuja como emoji, de doble ancho', () => {
+    // `✎` (U+270E) y `⚙` (U+2699) se veían a doble ancho y se comían el espacio siguiente: los bloques de
+    // símbolos varios (U+2600-26FF) y de dingbats (U+2700-27BF) quedan fuera
+    const iconos = [...Object.values(ICONO_DE_ESTADO), ICONO_DE_CORRIDA]
+
+    for (const icono of iconos) {
+      const punto = icono.codePointAt(0) ?? 0
+
+      expect(icono).toHaveLength(1)
+      expect(punto < 0x2600 || punto > 0x27bf).toBe(true)
+    }
+  })
+
   test('el resumen cuenta por estado, en un orden fijo y sin los estados vacíos', () => {
     expect(resumenDeEstados([])).toEqual([])
     expect(resumenDeEstados(['esperando', 'herramienta', 'escribiendo', 'escribiendo'])).toEqual([
@@ -375,7 +409,7 @@ describe('diseño de la vista de agentes', () => {
     })
 
     const larga = partesDeActividad(conTexto(ACTIVIDAD_VACIA, 'x'.repeat(100)), 20)
-    expect(larga.icono).toBe('✎')
+    expect(larga.icono).toBe('≡')
     expect(larga.icono.length + 1 + larga.texto.length).toBeLessThanOrEqual(20)
   })
 
@@ -461,7 +495,7 @@ describe('vista de agentes en el panel', () => {
     expect(await ui.find({ type: 'Text', text: 'Agentes en vivo' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Nada en ejecución por ahora/ })).toBeDefined()
     // sin agentes no hay nada que resumir ni nada a lo que apuntar: solo una invitación a lanzar uno
-    expect(await ui.find({ type: 'Text', text: /^[✎▸…·] \d/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^[≡▸…·] \d/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /aparece acá/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'Esc: volver al panel' })).toBeDefined()
     await ui.unmount()
@@ -492,7 +526,7 @@ describe('vista de agentes en el panel', () => {
     await $.agent.spawn({ ...SPAWN, description: 'segundo', workflow: { runId: 'wf_abcdef123456', agentIndex: 2 } })
 
     const ui = await montar($)
-    expect(await ui.find({ type: 'Text', text: '⚙ workflow wf_abcdef12' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '◊ workflow wf_abcdef12' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /2 agentes/ })).toBeDefined()
     // un punto por agente de la corrida, del color de lo que hace
     expect(await ui.findAll({ type: 'Text', text: '●' })).toHaveLength(2)
@@ -720,7 +754,7 @@ describe('vista de agentes en el panel', () => {
 
       const ui = await montar($)
       // el ícono de «escribiendo» va aparte del texto, para colorearlo
-      expect(await ui.find({ type: 'Text', text: '✎' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: '≡' })).toBeDefined()
 
       // la frase está una vez, en la línea de actividad; al desplegar se suma la del detalle
       expect(await ui.findAll({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toHaveLength(1)
@@ -739,7 +773,7 @@ describe('vista de agentes en el panel', () => {
       await paso($, 'rs1')
 
       const ui = await montar($)
-      expect(await ui.find({ type: 'Text', text: /^✎ 1\s*$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^≡ 1\s*$/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /^· 1\s*$/ })).toBeDefined()
       await ui.unmount()
     })
@@ -966,7 +1000,7 @@ describe('vista de agentes en el panel', () => {
     })
 
     test('mientras el motor no contesta, el botón avisa que está pidiendo y no encola otra vez', async ($, on) => {
-      mock.clock(on)
+      const reloj = mock.clock(on)
       conAgentes(on, { 'trabajador': 'wk7' })
       let pedidos = 0
       let soltar: () => void = () => {}
@@ -988,7 +1022,12 @@ describe('vista de agentes en el panel', () => {
         await Promise.resolve()
       }
 
-      expect(await ui.find({ type: 'Text', text: /Pidiendo \/workflows/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: AVISO_DE_PEDIDO })).toBeDefined()
+
+      // el motor suele abrir su vista sin avisar y su comando puede seguir pendiente mientras esa vista está
+      // abierta: el aviso no puede quedarse pegado, aunque el pedido siga sin contestar
+      await reloj.advance(PLAZO_DEL_AVISO_DE_PEDIDO_MS)
+      expect(await ui.find({ type: 'Text', text: AVISO_DE_PEDIDO })).toBeUndefined()
 
       // otra pulsación mientras el motor no contesta no encola un segundo pedido
       await ui.press({ key: 'abrir-workflows' })
