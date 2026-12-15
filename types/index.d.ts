@@ -38,6 +38,12 @@ export type AgenteEnCurso = {
   esWorkflow: boolean
   tokens: number | null
   visto: number
+  /** Id del agente que lo lanzó; `null` si lo lanzó la sesión principal. Ausente en lo que dejó una versión anterior del mod. */
+  padre?: string | null
+  /** Id de la corrida de workflow (`wf_…`) a la que pertenece; `null` si no es de un workflow. */
+  corrida?: string | null
+  /** Cuándo se lanzó (ms): de ahí sale el tiempo que lleva en curso. */
+  inicio?: number
 }
 
 /** Lo último que se supo de un agente cuando terminó: sirve para reponerlo si un mensaje lo reanuda. */
@@ -91,6 +97,9 @@ declare module 'claude-code' {
       cambios: CambiosDeGit | null
       baseDeCambios: BaseDeCambios | null
       cambiosPorRevisar: boolean
+      cuadro: number
+      aviso: string | null
+      abierto: string | null
     }
   }
 }

@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, HookStream, Register, TurnStepChunk, TurnStepResult } from 'claude-code'
 
 import type {
   AgenteEnCurso,
@@ -16,6 +16,11 @@ import type {
 } from '../types'
 
 const PANEL = 'contexto-lateral'
+/**
+ * La vista de agentes es un panel aparte del lateral: el motor recuerda que un panel se pidió a ventana
+ * completa y un clic en él lo vuelve a abrir así, o sea que cualquier clic en la barra lateral la reabriría.
+ */
+const PANEL_DE_AGENTES = 'contexto-lateral-agentes'
 
 const contexto = atom({ plugin: 'contexto-lateral', key: 'contexto' } as const, null)
 const modelos = atom({ plugin: 'contexto-lateral', key: 'modelos' } as const, [])
@@ -34,6 +39,10 @@ const mcpConsultando = atom({ plugin: 'contexto-lateral', key: 'mcpConsultando' 
 const cambios = atom({ plugin: 'contexto-lateral', key: 'cambios' } as const, null)
 const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } as const, null)
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
+const cuadro = atom({ plugin: 'contexto-lateral', key: 'cuadro' } as const, 0)
+const aviso = atom({ plugin: 'contexto-lateral', key: 'aviso' } as const, null)
+/** El agente cuya tarjeta está desplegada (con su detalle) en la vista de agentes. */
+const abierto = atom({ plugin: 'contexto-lateral', key: 'abierto' } as const, null)
 
 type Uso = {
   input_tokens: number
@@ -186,7 +195,7 @@ export const conRetirado = (
     },
   ].slice(-RETIRADOS_RECORDADOS)
 
-type AgenteListado = { description: string; type: string; status: string }
+type AgenteListado = { description: string; type: string; status: string; parentId?: string }
 
 /**
  * Un agente que da pasos sin estar en el panel y que la API todavía lista como vivo es uno terminado
@@ -220,6 +229,9 @@ export const adoptarAgente = (datos: {
     esWorkflow: false,
     tokens,
     visto: ahora,
+    padre: listado.parentId ?? null,
+    corrida: null,
+    inicio: ahora,
   }
 }
 
@@ -233,6 +245,489 @@ export const porcentajeDeAgente = (
   return agente.tokens === null || !ventana
     ? null
     : Math.min(100, Math.round((agente.tokens / ventana) * 100))
+}
+
+/** Cada cuánto avanza la animación de la vista de agentes. Solo late mientras hay agentes en curso. */
+export const PASO_DE_ANIMACION_MS = 200
+
+const RUEDA = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+/** El giro de la rueda de «trabajando» en un cuadro de la animación. */
+export const ruedaEnCuadro = (numero: number): string =>
+  RUEDA[((numero % RUEDA.length) + RUEDA.length) % RUEDA.length] ?? '⠋'
+
+/** `12s`, `3m 05s`, `1h 02m`. */
+export const formatearDuracion = (ms: number): string => {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const horas = Math.floor(total / 3600)
+  const minutos = Math.floor((total % 3600) / 60)
+  const segundos = total % 60
+
+  if (horas > 0) {
+    return `${horas}h ${dosDigitos(minutos)}m`
+  }
+
+  return minutos > 0 ? `${minutos}m ${dosDigitos(segundos)}s` : `${segundos}s`
+}
+
+export const etiquetaDeAgente = (agente: AgenteEnCurso): string =>
+  agente.esWorkflow ? ' [workflow]' : agente.enSegundoPlano ? ' [2º plano]' : ''
+
+/**
+ * Un nodo del grafo de agentes: un subagente o, sin id propio, el grupo de agentes que lanzó una
+ * corrida de workflow. `hijos` son los agentes que ese nodo lanzó a su vez.
+ */
+export type NodoDeAgente = {
+  clave: string
+  tipo: 'agente' | 'corrida'
+  agente: AgenteEnCurso | null
+  /** Solo en un nodo de corrida: el id de la corrida (`wf_…`). */
+  corrida: string | null
+  hijos: NodoDeAgente[]
+}
+
+const claveDeCorrida = (agente: AgenteEnCurso): string | null =>
+  agente.corrida || (agente.esWorkflow ? 'workflow' : null)
+
+/** Los hermanos de una misma corrida de workflow cuelgan de un nodo de corrida, puesto donde estaba el primero. */
+const nodosDe = (
+  agentes: ReadonlyArray<AgenteEnCurso>,
+  clavePadre: string,
+  construir: (agente: AgenteEnCurso) => NodoDeAgente,
+): NodoDeAgente[] => {
+  const nodos: NodoDeAgente[] = []
+  const corridas = new Map<string, NodoDeAgente>()
+
+  for (const agente of agentes) {
+    const corrida = claveDeCorrida(agente)
+
+    if (corrida === null) {
+      nodos.push(construir(agente))
+      continue
+    }
+
+    let grupo = corridas.get(corrida)
+
+    if (grupo === undefined) {
+      grupo = { clave: `${clavePadre}/corrida:${corrida}`, tipo: 'corrida', agente: null, corrida, hijos: [] }
+      corridas.set(corrida, grupo)
+      nodos.push(grupo)
+    }
+
+    grupo.hijos.push(construir(agente))
+  }
+
+  return nodos
+}
+
+/**
+ * El árbol de quién lanzó a quién. Un agente cuyo padre ya no figura (terminó) cuelga de la sesión
+ * principal, igual que uno guardado por una versión anterior, que no sabía quién lo lanzó.
+ */
+export const armarArbolDeAgentes = (lista: ReadonlyArray<AgenteEnCurso>): NodoDeAgente[] => {
+  const ids = new Set(lista.map(a => a.id))
+  const hijosDe = new Map<string, AgenteEnCurso[]>()
+  const raices: AgenteEnCurso[] = []
+
+  for (const agente of lista) {
+    const padre = agente.padre ?? null
+
+    if (padre !== null && padre !== agente.id && ids.has(padre)) {
+      hijosDe.set(padre, [...(hijosDe.get(padre) ?? []), agente])
+    } else {
+      raices.push(agente)
+    }
+  }
+
+  const visitados = new Set<string>()
+  const construir = (agente: AgenteEnCurso): NodoDeAgente => {
+    visitados.add(agente.id)
+    const hijos = (hijosDe.get(agente.id) ?? []).filter(h => !visitados.has(h.id))
+
+    return { clave: agente.id, tipo: 'agente', agente, corrida: null, hijos: nodosDe(hijos, agente.id, construir) }
+  }
+
+  const arbol = nodosDe(raices, 'raiz', construir)
+
+  // un ciclo de padres (A hijo de B y B hijo de A) los dejaría sin raíz: se los muestra igual
+  for (const agente of lista) {
+    if (!visitados.has(agente.id)) {
+      arbol.push(construir(agente))
+    }
+  }
+
+  return arbol
+}
+
+export type FilaDeArbol = {
+  nodo: NodoDeAgente
+  /** Por cada nivel de ancestros, si debajo siguen hermanos: ahí se dibuja la guía `│`. */
+  guias: boolean[]
+  esUltimo: boolean
+}
+
+/** El árbol en el orden en que se dibuja, con lo que cada fila necesita para trazar sus guías. */
+export const aplanarArbol = (raices: ReadonlyArray<NodoDeAgente>): FilaDeArbol[] => {
+  const filas: FilaDeArbol[] = []
+  const recorrer = (nodos: ReadonlyArray<NodoDeAgente>, guias: boolean[]) => {
+    nodos.forEach((nodo, posicion) => {
+      const esUltimo = posicion === nodos.length - 1
+      filas.push({ nodo, guias, esUltimo })
+      recorrer(nodo.hijos, [...guias, !esUltimo])
+    })
+  }
+
+  recorrer(raices, [])
+
+  return filas
+}
+
+/** Renglones de la tarjeta de un agente: borde, tres líneas (modelo, tarea, actividad) y borde. */
+export const ALTO_DE_TARJETA = 5
+
+/** Renglones que ocupa un nodo: la tarjeta de un agente (más su detalle si está desplegada) o la línea de una corrida. */
+export const altoDeNodo = (nodo: NodoDeAgente, desplegado = false): number =>
+  nodo.tipo === 'agente' ? ALTO_DE_TARJETA + (desplegado ? ALTO_DE_DETALLE : 0) : 1
+
+/** Lo que va a la izquierda de un nodo en cada uno de sus renglones: las guías de sus ancestros y su propio codo. */
+export const guiasDeNodo = (fila: FilaDeArbol, desplegado = false): string[] => {
+  const alto = altoDeNodo(fila.nodo, desplegado)
+  const codo = alto === 1 ? 0 : 1
+  const ancestros = fila.guias.map(sigue => (sigue ? '│  ' : '   ')).join('')
+
+  return Array.from({ length: alto }, (_, renglon) => {
+    if (renglon === codo) {
+      return `${ancestros}${fila.esUltimo ? '└─ ' : '├─ '}`
+    }
+
+    // antes del codo la línea baja desde el padre; después sigue solo si quedan hermanos
+    return `${ancestros}${renglon < codo || !fila.esUltimo ? '│  ' : '   '}`
+  })
+}
+
+/** Lo que se sabe, en vivo, de lo que hace un agente: sale de los trozos de su stream y de sus llamadas a herramientas. */
+export type ActividadDeAgente = {
+  /** Lo último que escribió, en una sola línea. */
+  texto: string
+  /** Sus últimas llamadas a herramientas (`Bash: git status`), la más reciente al final. */
+  llamadas: string[]
+  /** Lo último que hizo: escribir, pensar o llamar a una herramienta; `null` si todavía no hizo nada. */
+  ultimo: 'texto' | 'pensando' | 'herramienta' | null
+}
+
+export const ACTIVIDAD_VACIA: ActividadDeAgente = { texto: '', llamadas: [], ultimo: null }
+
+/** Cuántos caracteres del final de lo que escribió se recuerdan. */
+export const COLA_DE_TEXTO = 600
+export const LLAMADAS_RECORDADAS = 6
+/** De cuántos agentes se recuerda la actividad a la vez: el más viejo se olvida, para no crecer sin tope. */
+export const AGENTES_CON_ACTIVIDAD = 100
+
+export const conTexto = (actividad: ActividadDeAgente, texto: string): ActividadDeAgente => ({
+  ...actividad,
+  texto: `${actividad.texto}${texto}`.replace(/\s+/g, ' ').slice(-COLA_DE_TEXTO),
+  ultimo: 'texto',
+})
+
+export const conPensando = (actividad: ActividadDeAgente): ActividadDeAgente => ({
+  ...actividad,
+  ultimo: 'pensando',
+})
+
+export const conLlamada = (actividad: ActividadDeAgente, llamada: string): ActividadDeAgente => ({
+  ...actividad,
+  llamadas: [...actividad.llamadas, llamada].slice(-LLAMADAS_RECORDADAS),
+  ultimo: 'herramienta',
+})
+
+/** Los campos de la entrada de una herramienta que mejor dicen qué hace, del más al menos útil. */
+const CAMPOS_DE_LLAMADA = ['command', 'pattern', 'file_path', 'path', 'url', 'query', 'description', 'prompt']
+
+/**
+ * Una ruta que no entra se queda con sus dos últimos tramos (`…/hooks/register.tsx`): lo que importa
+ * de un archivo es cuál es, no en qué carpeta de la máquina está.
+ */
+export const acortarRuta = (ruta: string, maximo = 40): string => {
+  const limpia = ruta.replace(/\\/g, '/')
+
+  if (limpia.length <= maximo) {
+    return limpia
+  }
+
+  const final = limpia.split('/').filter(tramo => tramo !== '').slice(-2).join('/')
+
+  return final.length < limpia.length ? `…/${final}` : limpia
+}
+
+/** `Bash: git status`, `Read: src/index.ts`: el nombre de la herramienta y lo que la entrada tenga de más claro. */
+export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<string, unknown>>): string => {
+  // un shell casi siempre empieza con `cd <ruta> &&`, que se come el ancho y tapa el comando de verdad
+  const deShell =
+    (herramienta === 'Bash' || herramienta === 'PowerShell') && typeof entrada.command === 'string'
+      ? etiquetaDeShell(entrada.command, typeof entrada.description === 'string' ? entrada.description : '')
+      : ''
+  const campo = CAMPOS_DE_LLAMADA.find(nombre => typeof entrada[nombre] === 'string' && entrada[nombre] !== '')
+  const valor = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+  const generico = campo === 'file_path' || campo === 'path' ? acortarRuta(valor) : valor
+  const detalle = deShell !== '' ? deShell : generico
+
+  return recortar(detalle === '' ? herramienta : `${herramienta}: ${detalle}`, 80)
+}
+
+/** Lo último de un texto que entre en `ancho` columnas, con una elipsis delante si se cortó. */
+export const finalDe = (texto: string, ancho: number): string =>
+  texto.length <= ancho ? texto : `…${texto.slice(-Math.max(1, ancho - 1))}`
+
+/**
+ * Lo que dice la tarjeta cuando no llegó nada del agente. «Visible» y no «todavía»: puede que no haya
+ * hecho nada, o que el mod no vea su actividad (un workflow remoto no tiene bucle local, y un reload
+ * vacía la memoria de lo que ya había llegado).
+ */
+export const SIN_ACTIVIDAD = 'sin actividad visible'
+
+export type EstadoDeAgente = 'escribiendo' | 'herramienta' | 'pensando' | 'esperando'
+
+/** Lo que hace el agente ahora, según lo último que llegó de él. */
+export const estadoDeAgente = (actividad: ActividadDeAgente | undefined): EstadoDeAgente => {
+  switch (actividad?.ultimo) {
+    case 'texto':
+      return 'escribiendo'
+    case 'herramienta':
+      return 'herramienta'
+    case 'pensando':
+      return 'pensando'
+    default:
+      return 'esperando'
+  }
+}
+
+/** Un color por estado, del tema, para que sigan a la persona sea cual sea su tema (claro u oscuro). */
+export const COLOR_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
+  escribiendo: 'success',
+  herramienta: 'suggestion',
+  pensando: 'permission',
+  esperando: 'subtle',
+}
+
+/**
+ * Íconos de un solo ancho y sin versión emoji. `✎` (U+270E) y `⚙` (U+2699) los dibuja a doble ancho
+ * la terminal del dueño, como emoji, y se comen el espacio que sigue (verificado en sus capturas).
+ */
+export const ICONO_DE_ESTADO: Readonly<Record<EstadoDeAgente, string>> = {
+  escribiendo: '≡',
+  herramienta: '▸',
+  pensando: '…',
+  esperando: '·',
+}
+
+/** El rombo (◊, de la tabla clásica de Windows) marca la línea de una corrida de workflow. */
+export const ICONO_DE_CORRIDA = '◊'
+
+const ORDEN_DE_ESTADOS: readonly EstadoDeAgente[] = ['escribiendo', 'herramienta', 'pensando', 'esperando']
+
+/** Cuántos agentes hay en cada estado, en un orden fijo y sin los estados vacíos. */
+export const resumenDeEstados = (
+  estados: ReadonlyArray<EstadoDeAgente>,
+): Array<{ estado: EstadoDeAgente; cantidad: number }> =>
+  ORDEN_DE_ESTADOS.map(estado => ({ estado, cantidad: estados.filter(e => e === estado).length })).filter(
+    r => r.cantidad > 0,
+  )
+
+/** La línea de actividad de la tarjeta en dos partes, para colorear el ícono por estado y dejar el texto aparte. */
+export const partesDeActividad = (
+  actividad: ActividadDeAgente | undefined,
+  ancho: number,
+): { estado: EstadoDeAgente; icono: string; texto: string } => {
+  const estado = estadoDeAgente(actividad)
+  const icono = ICONO_DE_ESTADO[estado]
+  const sitio = Math.max(1, ancho - 2)
+
+  if (actividad === undefined) {
+    return { estado, icono, texto: SIN_ACTIVIDAD }
+  }
+
+  switch (estado) {
+    case 'escribiendo':
+      return { estado, icono, texto: finalDe(actividad.texto.trim(), sitio) }
+    case 'herramienta':
+      return { estado, icono, texto: recortar(actividad.llamadas.at(-1) ?? 'herramienta', sitio) }
+    case 'pensando':
+      return { estado, icono, texto: 'pensando' }
+    default:
+      return { estado, icono, texto: SIN_ACTIVIDAD }
+  }
+}
+
+/** La línea de actividad de la tarjeta: qué está haciendo el agente ahora. */
+export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho: number): string => {
+  const { estado, icono, texto } = partesDeActividad(actividad, ancho)
+
+  return estado === 'esperando' ? texto : `${icono} ${texto}`
+}
+
+export const ANCHO_DEL_MEDIDOR = 8
+/** Con menos ancho que esto la tarjeta muestra solo el porcentaje, sin la barra. */
+export const ANCHO_PARA_EL_MEDIDOR = 30
+
+export type CargaDeAgente = {
+  tokens: string
+  barra: { llenos: string; vacios: string } | null
+  porcentaje: string
+  /** Columnas que ocupa todo junto: la descripción de la tarjeta se recorta para dejarles sitio. */
+  largo: number
+}
+
+/** Lo que la tarjeta muestra a la derecha de su descripción: los tokens, el medidor de contexto y su porcentaje. */
+export const cargaDeAgente = (tokens: number | null, porcentaje: number | null, ancho: number): CargaDeAgente => {
+  if (tokens === null) {
+    return { tokens: '', barra: null, porcentaje: '', largo: 0 }
+  }
+
+  const texto = formatear(tokens)
+  const pct = porcentaje === null ? '' : `${porcentaje}%`
+  const barra =
+    porcentaje !== null && ancho >= ANCHO_PARA_EL_MEDIDOR ? armarBarra(porcentaje, ANCHO_DEL_MEDIDOR, GLIFOS_FINOS) : null
+  const largo = texto.length + (barra === null ? 0 : ANCHO_DEL_MEDIDOR + 1) + (pct === '' ? 0 : pct.length + 1)
+
+  return { tokens: texto, barra, porcentaje: pct, largo }
+}
+
+/** Cuántos puntos de estado muestra, como mucho, la línea de una corrida de workflow. */
+export const PUNTOS_DE_UNA_CORRIDA = 10
+
+/** Cada cuántos cuadros de la animación el pulso baja un renglón. */
+export const CUADROS_POR_RENGLON_DEL_PULSO = 2
+
+/**
+ * El renglón de guía encendido en este cuadro: el pulso baja por las guías que se ven (las vacías se
+ * saltan) y vuelve a empezar arriba. Da -1 si no hay ninguna guía.
+ */
+export const indiceDelPulso = (numeroDeCuadro: number, guias: ReadonlyArray<string>): number => {
+  const visibles = guias.flatMap((guia, indice) => (guia.trim() === '' ? [] : [indice]))
+
+  if (visibles.length === 0) {
+    return -1
+  }
+
+  const paso = Math.floor(Math.max(0, numeroDeCuadro) / CUADROS_POR_RENGLON_DEL_PULSO)
+
+  return visibles[paso % visibles.length] ?? -1
+}
+
+/** Parte un texto en líneas de hasta `ancho` caracteres, por palabras, y se queda con las últimas. */
+export const envolver = (texto: string, ancho: number, maximoDeLineas: number): string[] => {
+  const lineas: string[] = []
+  let actual = ''
+
+  for (const palabra of texto.split(' ')) {
+    if (palabra === '') {
+      continue
+    }
+
+    const entera = palabra.length > ancho ? palabra.slice(0, ancho) : palabra
+
+    if (actual === '') {
+      actual = entera
+    } else if (actual.length + 1 + entera.length <= ancho) {
+      actual = `${actual} ${entera}`
+    } else {
+      lineas.push(actual)
+      actual = entera
+    }
+  }
+
+  if (actual !== '') {
+    lineas.push(actual)
+  }
+
+  return lineas.slice(-maximoDeLineas)
+}
+
+export const LINEAS_DE_LLAMADAS = 3
+export const LINEAS_DE_TEXTO = 3
+/** Renglones fijos del detalle de una tarjeta desplegada: el guía del árbol la acompaña renglón por renglón. */
+export const ALTO_DE_DETALLE = 1 + LINEAS_DE_LLAMADAS + 1 + LINEAS_DE_TEXTO
+/** En qué renglón del detalle empieza el título de «lo último que escribió»; el del renglón 0 es el de las llamadas. */
+export const RENGLON_DEL_TITULO_DE_TEXTO = 1 + LINEAS_DE_LLAMADAS
+
+const rellenar = (lineas: string[], cantidad: number): string[] =>
+  [...lineas, ...Array.from({ length: cantidad }, () => '')].slice(0, cantidad)
+
+/** El detalle de una tarjeta desplegada: siempre ALTO_DE_DETALLE líneas de hasta `ancho` caracteres. */
+export const lineasDeDetalle = (actividad: ActividadDeAgente | undefined, ancho: number): string[] => {
+  const llamadas = (actividad?.llamadas ?? []).slice(-LINEAS_DE_LLAMADAS).map(l => recortar(l, ancho))
+  const texto = actividad?.texto.trim() ?? ''
+  // si lo recordado llegó al tope, lo escrito empezó antes: la primera línea lo avisa con una elipsis
+  const cortado = (actividad?.texto.length ?? 0) >= COLA_DE_TEXTO
+  const escrito = envolver(cortado ? `…${texto}` : texto, ancho, LINEAS_DE_TEXTO)
+
+  return [
+    'Últimas llamadas',
+    ...rellenar(llamadas.length === 0 ? ['(ninguna todavía)'] : llamadas, LINEAS_DE_LLAMADAS),
+    'Lo último que escribió',
+    ...rellenar(escrito.length === 0 ? ['(nada todavía)'] : escrito, LINEAS_DE_TEXTO),
+  ].map(linea => recortar(linea, ancho))
+}
+
+/**
+ * La actividad de cada agente, en memoria del módulo y no en un átomo: llega trozo a trozo, muchas
+ * veces por segundo, y un átomo redibujaría a cada trozo. La vista grande la lee en cada cuadro de su
+ * animación. Un reload la pierde y se vuelve a llenar sola.
+ */
+const actividades = new Map<string, ActividadDeAgente>()
+
+const anotarActividad = (id: string, cambio: (previa: ActividadDeAgente) => ActividadDeAgente) => {
+  const nueva = cambio(actividades.get(id) ?? ACTIVIDAD_VACIA)
+
+  // se vuelve a insertar: el último de la lista es el más reciente y el primero, el que se olvida
+  actividades.delete(id)
+  actividades.set(id, nueva)
+
+  if (actividades.size > AGENTES_CON_ACTIVIDAD) {
+    const masViejo = actividades.keys().next().value
+
+    if (masViejo !== undefined) {
+      actividades.delete(masViejo)
+    }
+  }
+}
+
+const anotarTrozo = (id: string, trozo: TurnStepChunk) => {
+  if (trozo.kind === 'text') {
+    anotarActividad(id, previa => conTexto(previa, trozo.text))
+  } else if (trozo.kind === 'thinking') {
+    anotarActividad(id, conPensando)
+  }
+}
+
+const anotarLlamada = (id: string, llamada: string) => {
+  anotarActividad(id, previa => conLlamada(previa, llamada))
+}
+
+const olvidarActividad = (id: string) => {
+  actividades.delete(id)
+}
+
+/** Lo que se sabe de lo que hace el agente: lo que escribió y las herramientas que llamó. */
+export const actividadDe = (id: string): ActividadDeAgente | undefined => actividades.get(id)
+
+/**
+ * Pasa los trozos del stream de un agente tal cual y anota lo que escribe, para mostrarlo en su
+ * tarjeta. Es el patrón de la doc para un hook que transforma un stream: `for await` y después
+ * `stream.result`.
+ */
+async function* observarPaso(flujo: HookStream<TurnStepChunk, TurnStepResult>, agenteId: string) {
+  for await (const trozo of flujo) {
+    try {
+      anotarTrozo(agenteId, trozo)
+    } catch {
+      // observar nunca debe romper el turno
+    }
+
+    yield trozo
+  }
+
+  return await flujo.result
 }
 
 /** Dónde se recuerdan, entre sesiones, las ventanas que el panel aprendió de cada modelo. */
@@ -510,6 +1005,48 @@ const refrescarProyecto = async ($: EngineInterface) => {
   }
 }
 
+/** Cuánto se espera a un cuadro agendado antes de darlo por perdido y agendar otro. */
+export const PLAZO_DE_UN_CUADRO_MS = PASO_DE_ANIMACION_MS * 10
+
+/**
+ * Si el cuadro agendado en `agendadoEn` todavía puede llegar. Pasado el plazo (o si el reloj retrocedió)
+ * se lo da por perdido: un hook de otro mod puede negar el temporizador, y entonces el cuadro nunca
+ * llega y la animación quedaría congelada hasta un reload.
+ */
+export const cuadroSigueEnCamino = (agendadoEn: number | null, ahora: number): boolean =>
+  agendadoEn !== null && ahora >= agendadoEn && ahora - agendadoEn < PLAZO_DE_UN_CUADRO_MS
+
+/**
+ * Cuándo se agendó el cuadro de la animación que está en camino. Cada dibujo de la vista grande agenda
+ * uno solo, aunque lo dibujen muchas veces seguidas. Es una variable del módulo: un reload la baja
+ * junto con los temporizadores del módulo viejo.
+ */
+let cuadroAgendadoEn: number | null = null
+
+/**
+ * La animación se mantiene sola: dibujar la vista grande con agentes en curso agenda el próximo
+ * cuadro, y ese cuadro la dibuja de nuevo. Sin la vista abierta o sin agentes nadie agenda nada,
+ * así que una sesión quieta no despierta al motor.
+ */
+const agendarCuadro = ($: EngineInterface, ahora: number) => {
+  if (cuadroSigueEnCamino(cuadroAgendadoEn, ahora)) {
+    return
+  }
+
+  cuadroAgendadoEn = ahora
+
+  try {
+    $.clock.after(PASO_DE_ANIMACION_MS, () => {
+      cuadroAgendadoEn = null
+      void update($, cuadro, n => n + 1).catch(() => {
+        // animar nunca debe romper nada: el próximo dibujo vuelve a agendar
+      })
+    })
+  } catch {
+    cuadroAgendadoEn = null
+  }
+}
+
 const reconciliarAgentes = async ($: EngineInterface) => {
   try {
     const vivos = new Set((await $.agent.list()).map(a => a.id))
@@ -538,6 +1075,14 @@ const retirarAgente = async ($: EngineInterface, id: string) => {
   }
 
   await update($, agentes, lista => lista.filter(a => a.id !== id))
+  olvidarActividad(id)
+
+  try {
+    // si el mismo agente vuelve (un mensaje lo reanuda), no debe volver ya desplegado
+    await update($, abierto, actual => (actual === id ? null : actual))
+  } catch {
+    // sin esto, a lo sumo vuelve desplegado
+  }
 }
 
 /** Un agente que da pasos sin figurar en el panel: se lo repone solo si adoptarAgente lo permite. */
@@ -760,10 +1305,148 @@ const marcarCambiosPorRevisar = async ($: EngineInterface) => {
   }
 }
 
+/** Con menos que esto la tarjeta de un agente no deja leer ni el modelo ni la descripción. */
+const ANCHO_MINIMO_DE_TARJETA = 24
+export const ANCHO_MAXIMO_DE_TARJETA = 60
+/** Lo que mide, a la izquierda de un nodo, cada nivel del árbol: la guía `│  ` o el codo `├─ `. */
+const ANCHO_DE_GUIA = 3
+
+/** El ancho de la tarjeta de un agente según las columnas que hay y lo que le quitan las guías de sus ancestros. */
+export const anchoDeTarjeta = (columnas: number, nivel: number): number =>
+  Math.max(
+    ANCHO_MINIMO_DE_TARJETA,
+    Math.min(ANCHO_MAXIMO_DE_TARJETA, columnas - (nivel + 1) * ANCHO_DE_GUIA - 1),
+  )
+
+/**
+ * Pone la transcripción de un agente (o, sin id, la de la sesión principal) en la vista principal.
+ * Dice si el motor la abrió: si no, el motivo queda en la vista, porque un toast se pierde si no se
+ * mira justo entonces.
+ */
+const abrirTranscripcion = async ($: EngineInterface, agentId?: string): Promise<boolean> => {
+  try {
+    const resultado = await $.ui.view(agentId === undefined ? {} : { agentId })
+    await update($, aviso, () =>
+      resultado.deny === undefined ? null : `No se pudo abrir la transcripción: ${resultado.deny}`,
+    )
+
+    return resultado.deny === undefined
+  } catch {
+    try {
+      await update($, aviso, () => 'No se pudo abrir la transcripción.')
+    } catch {
+      // sin aviso: no hay nada que reparar
+    }
+
+    return false
+  }
+}
+
+/**
+ * Un clic en la tarjeta de un agente: su transcripción si el motor la abre y, si no, su detalle
+ * desplegado (otro clic lo pliega). A un agente de workflow no se le pide la transcripción: el motor
+ * contesta «no agent under that id», porque ninguna lista lo nombra.
+ */
+const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
+  try {
+    if (agente.esWorkflow) {
+      await update($, aviso, () => null)
+    } else if (await abrirTranscripcion($, agente.id)) {
+      return
+    }
+
+    await update($, abierto, actual => (actual === agente.id ? null : agente.id))
+  } catch {
+    // sin detalle: el próximo clic vuelve a intentarlo
+  }
+}
+
+/** El aviso mientras se espera a que el motor abra `/workflows`. */
+export const AVISO_DE_PEDIDO = 'Pidiendo /workflows al motor… (lo abre cuando la sesión esté libre)'
+
+/** Cuánto se deja ese aviso: el motor suele abrir su vista enseguida, así que no puede quedarse pegado. */
+export const PLAZO_DEL_AVISO_DE_PEDIDO_MS = 4000
+
+/**
+ * Si ya se le pidió `/workflows` al motor y todavía no contestó. El motor encola un comando de un mod
+ * hasta que la sesión está libre, así que el botón puede tardar: sin esto se lo apretaría diez veces.
+ */
+let pidiendoWorkflows = false
+
+/**
+ * Devuelve la vista de agentes a su pestaña del lateral. La vista de workflows del motor se dibuja
+ * debajo de la nuestra, que a ventana completa la tapa: hay que dejarle la ventana.
+ */
+const dejarLaVentana = async ($: EngineInterface) => {
+  try {
+    await $.ui.close({ id: PANEL_DE_AGENTES })
+  } catch {
+    // si no se pudo cerrar, el comando se pide igual
+  }
+
+  try {
+    await $.ui.open(ABRIR_AGENTES)
+  } catch {
+    // sin la pestaña, se vuelve a abrir con /agentes
+  }
+}
+
+/**
+ * El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente.
+ * Antes deja la ventana (`dejarLaVentana`); si el motor no puede abrir `/workflows`, el motivo queda en
+ * el aviso de la pestaña «Agentes».
+ */
+const abrirWorkflows = async ($: EngineInterface) => {
+  if (pidiendoWorkflows) {
+    return
+  }
+
+  pidiendoWorkflows = true
+
+  try {
+    await update($, aviso, () => AVISO_DE_PEDIDO)
+
+    try {
+      // el motor abre su vista sin avisar y su comando puede seguir pendiente mientras esa vista está
+      // abierta (el dueño la vio abrirse con el aviso todavía puesto): pasado el plazo el aviso se baja solo
+      $.clock.after(PLAZO_DEL_AVISO_DE_PEDIDO_MS, () => {
+        void update($, aviso, actual => (actual === AVISO_DE_PEDIDO ? null : actual)).catch(() => {
+          // sin esto, el aviso se baja con la respuesta del motor
+        })
+      })
+    } catch {
+      // sin temporizador, el aviso se baja con la respuesta del motor
+    }
+
+    await dejarLaVentana($)
+    const resultado = await $.command.run({ command: 'workflows' })
+    await update($, aviso, () => (resultado.text ? recortar(`/workflows: ${resultado.text}`, 200) : null))
+  } catch (error) {
+    const motivo = error instanceof Error && error.message !== '' ? ` (${error.message})` : ''
+
+    try {
+      await update($, aviso, () => recortar(`No se pudo abrir /workflows desde acá.${motivo}`, 200))
+    } catch {
+      // sin aviso: no hay nada que reparar
+    }
+  } finally {
+    pidiendoWorkflows = false
+  }
+}
+
 export const ANCHO_DEL_PANEL = 44
 const ANCHO_MAXIMO_DE_LA_BARRA = 40
 
 const ABRIR = { id: PANEL, title: 'Contexto', columns: ANCHO_DEL_PANEL } as const
+
+/**
+ * La pestaña «Agentes»: queda siempre abierta en el lateral, junto a «Contexto» (el motor dibuja las
+ * pestañas mientras hay más de un panel abierto).
+ */
+const ABRIR_AGENTES = { id: PANEL_DE_AGENTES, title: 'Agentes', columns: ANCHO_DEL_PANEL } as const
+
+/** La misma pestaña a ventana completa. Esc la devuelve al lateral: no la cierra, la pestaña se queda. */
+const ABRIR_VISTA_GRANDE = { ...ABRIR_AGENTES, placement: 'full' } as const
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
@@ -772,6 +1455,13 @@ export const register: Register = (on, options) => {
       description: 'Abre el panel lateral con el contexto, los modelos y los tokens',
     })
 
+    await $.command.register({
+      name: 'agentes',
+      description: 'Abre la vista de agentes: quién lanzó a quién, en vivo',
+    })
+
+    // «Agentes» se abre primero: así «Contexto», que se abre último, es la pestaña que se ve al arrancar
+    void $.ui.open(ABRIR_AGENTES)
     void $.ui.open(ABRIR)
 
     $.clock.every(REVISION_DE_SHELLS_MS, () => {
@@ -827,6 +1517,12 @@ export const register: Register = (on, options) => {
     return { text: `Panel de contexto abierto (${ancho} columnas).` }
   })
 
+  on('command.run', { command: 'agentes' }, async $ => {
+    await $.ui.open(ABRIR_VISTA_GRANDE)
+
+    return { text: 'Vista de agentes abierta. Esc vuelve al panel.' }
+  })
+
   on('session.measure', async ($, e, next) => {
     await update($, contexto, () => e.context)
 
@@ -842,6 +1538,7 @@ export const register: Register = (on, options) => {
 
     if (resultado.deny === undefined && resultado.agentId !== undefined) {
       const id = resultado.agentId
+      const ahora = await $.clock.now()
       const nuevo: AgenteEnCurso = {
         id,
         descripcion: e.description,
@@ -850,7 +1547,10 @@ export const register: Register = (on, options) => {
         enSegundoPlano: e.background,
         esWorkflow: e.workflow !== undefined,
         tokens: null,
-        visto: await $.clock.now(),
+        visto: ahora,
+        padre: e.parentAgentId ?? null,
+        corrida: e.workflow?.runId || null,
+        inicio: ahora,
       }
       await update($, agentes, lista => [...lista.filter(a => a.id !== id), nuevo])
     }
@@ -859,7 +1559,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    const resultado = yield* next(e)
+    // de un agente se anota lo que va escribiendo (su tarjeta lo muestra); la sesión principal pasa sin tocarse
+    const resultado = e.agentId === undefined ? yield* next(e) : yield* observarPaso(next(e), e.agentId)
     const uso = resultado.usage
 
     if (uso) {
@@ -899,6 +1600,19 @@ export const register: Register = (on, options) => {
   // La lista del motor es de la sesión (no del subagente): vale igual desde cualquiera de los dos Stop.
   on('classic.Stop', async ($, e, next) => {
     await reconciliarShells($, e.background_tasks)
+
+    return next(e)
+  })
+
+  // Lo que llama cada agente (también los de un workflow, que el motor no lista), para mostrarlo en su tarjeta.
+  on('tool.call', async ($, e, next) => {
+    try {
+      if (e.agentId !== undefined) {
+        anotarLlamada(e.agentId, resumenDeLlamada(e.tool, { ...e }))
+      }
+    } catch {
+      // observar nunca debe romper la herramienta
+    }
 
     return next(e)
   })
@@ -955,8 +1669,221 @@ export const register: Register = (on, options) => {
     return resultado
   })
 
+  // La vista de agentes: el árbol de quién lanzó a quién, en vivo. Vive en su propio panel (la pestaña
+  // «Agentes», siempre junto a «Contexto»), que se abre a ventana completa con «Ver en grande» o /agentes.
+  on('ui.render', { component: 'Pane', requestId: PANEL_DE_AGENTES }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const enCurso: AgenteEnCurso[] = await read($, agentes)
+    const principal: string | null = await read($, modeloPrincipal)
+    const conocidas: Record<string, number> = await read($, ventanas)
+    // solo esta vista lee el cuadro: por eso la animación no redibuja el panel lateral
+    const numeroDeCuadro: number = await read($, cuadro)
+    const rueda = ruedaEnCuadro(numeroDeCuadro)
+    const nota: string | null = await read($, aviso)
+    const idAbierto: string | null = await read($, abierto)
+    const ahora = await $.clock.now()
+    const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
+    const grande = e.props.placement === 'full'
+    const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
+
+    if (enCurso.length > 0) {
+      agendarCuadro($, ahora)
+    }
+
+    const estados = new Map(enCurso.map(a => [a.id, estadoDeAgente(actividadDe(a.id))] as const))
+    const resumen = resumenDeEstados([...estados.values()])
+    // solo una tarjeta de agente se despliega: sus guías crecen con ella para que la rama no se corte
+    const guiasDeTodas = filas.map(fila =>
+      guiasDeNodo(fila, fila.nodo.tipo === 'agente' && fila.nodo.clave === idAbierto),
+    )
+    // el pulso: un renglón de guía que se enciende y baja por el árbol, como el dato pasando de un nodo al siguiente
+    const pulso = indiceDelPulso(numeroDeCuadro, guiasDeTodas.flat())
+    const inicios: number[] = []
+    let corrido = 0
+
+    for (const guias of guiasDeTodas) {
+      inicios.push(corrido)
+      corrido += guias.length
+    }
+
+    return (
+      <Box key="vista-de-agentes" flexDirection="column">
+        <Box>
+          <Text color="claude" bold>
+            Agentes en vivo
+          </Text>
+          <Text dimColor>{` (${enCurso.length}) `}</Text>
+          {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
+        </Box>
+        {resumen.length > 0 && (
+          <Box>
+            {resumen.map(r => (
+              <Text key={`resumen:${r.estado}`} color={COLOR_DE_ESTADO[r.estado]}>
+                {`${ICONO_DE_ESTADO[r.estado]} ${r.cantidad}  `}
+              </Text>
+            ))}
+          </Box>
+        )}
+        <Text dimColor>
+          {recortar(grande ? 'Tab y Enter, o un clic: ver qué hace el agente' : 'Un clic en un agente: ver qué hace', columnas)}
+        </Text>
+        {grande ? (
+          <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+        ) : (
+          <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+            Ver en grande
+          </Button>
+        )}
+        {enCurso.some(a => a.esWorkflow) && (
+          <Button key="abrir-workflows" onPress={() => abrirWorkflows($)}>
+            Abrir /workflows
+          </Button>
+        )}
+        {nota !== null && <Text color="warning">{nota}</Text>}
+        <Text>{' '}</Text>
+        <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
+          {'● Sesión principal'}
+          {principal !== null && <Text dimColor>{` · ${modeloCorto(principal)}`}</Text>}
+        </Button>
+        {enCurso.length === 0 && (
+          <Box flexDirection="column">
+            <Text dimColor>{'  Nada en ejecución por ahora.'}</Text>
+            <Text dimColor>{recortar('  Cuando arranque un agente o un workflow, aparece acá.', columnas)}</Text>
+          </Box>
+        )}
+        <Box key="arbol" flexDirection="column" overflowY="scroll">
+          {filas.map((fila, indice) => {
+            const { nodo } = fila
+            const guias = guiasDeTodas[indice] ?? []
+            const inicio = inicios[indice] ?? 0
+            const desplegado = nodo.tipo === 'agente' && nodo.clave === idAbierto
+            const margen = (
+              <Box flexDirection="column">
+                {guias.map((guia, renglon) => {
+                  const encendido = inicio + renglon === pulso
+
+                  return (
+                    <Text
+                      key={`${nodo.clave}:guia${renglon}`}
+                      color={encendido ? 'claude' : undefined}
+                      bold={encendido}
+                      dimColor={!encendido}
+                    >
+                      {guia}
+                    </Text>
+                  )
+                })}
+              </Box>
+            )
+
+            if (nodo.tipo === 'corrida') {
+              const desde = Math.min(...nodo.hijos.map(h => h.agente?.inicio ?? h.agente?.visto ?? ahora))
+              const nombre = nodo.corrida?.startsWith('wf_') ? ` ${nodo.corrida.slice(0, 11)}` : ''
+              const cantidad = `${nodo.hijos.length} agente${nodo.hijos.length === 1 ? '' : 's'}`
+              // un punto por agente de la corrida, del color de lo que hace
+              const puntos = nodo.hijos
+                .slice(0, PUNTOS_DE_UNA_CORRIDA)
+                .map(h => (h.agente === null ? 'esperando' : (estados.get(h.agente.id) ?? 'esperando')))
+
+              return (
+                <Box key={`fila:${nodo.clave}`}>
+                  {margen}
+                  <Text color="warning" bold inverse>{` ${ICONO_DE_CORRIDA} workflow${nombre} `}</Text>
+                  <Text dimColor>{` ${cantidad} · ${formatearDuracion(ahora - desde)} `}</Text>
+                  {puntos.map((estado, punto) => (
+                    <Text key={`${nodo.clave}:punto${punto}`} color={COLOR_DE_ESTADO[estado]}>
+                      ●
+                    </Text>
+                  ))}
+                </Box>
+              )
+            }
+
+            const agente = nodo.agente
+
+            if (agente === null) {
+              return null
+            }
+
+            const estado = estados.get(agente.id) ?? 'esperando'
+            const color = colorDeModelo(agente.modelo)
+            const ancho = anchoDeTarjeta(columnas, fila.guias.length)
+            const interior = ancho - 4
+            const pct = porcentajeDeAgente(agente, conocidas)
+            const carga = cargaDeAgente(agente.tokens, pct, interior)
+            const pastilla = ` ${rueda} ${modeloCorto(agente.modelo)} `
+            const tiempo = formatearDuracion(ahora - (agente.inicio ?? agente.visto))
+            const etiqueta = recortar(
+              etiquetaDeAgente(agente),
+              Math.max(0, interior - pastilla.length - tiempo.length - 1),
+            )
+            const actividad = actividadDe(agente.id)
+            const partes = partesDeActividad(actividad, interior)
+            const detalleDesplegado = desplegado ? lineasDeDetalle(actividad, interior) : []
+
+            return (
+              <Box key={`fila:${nodo.clave}`}>
+                {margen}
+                <Button key={`nodo:${nodo.clave}`} plain onPress={() => alPulsarNodo($, agente)}>
+                  <Box
+                    borderStyle={agente.esWorkflow ? 'bold' : 'round'}
+                    borderColor={color}
+                    borderDimColor={estado === 'esperando'}
+                    paddingX={1}
+                    flexDirection="column"
+                    width={ancho}
+                  >
+                    <Box justifyContent="space-between">
+                      <Box>
+                        <Text color={color} bold inverse>
+                          {pastilla}
+                        </Text>
+                        <Text dimColor>{etiqueta}</Text>
+                      </Box>
+                      <Text dimColor>{tiempo}</Text>
+                    </Box>
+                    <Box justifyContent="space-between">
+                      <Text bold wrap="truncate-end">
+                        {recortar(agente.descripcion || agente.tipo, Math.max(1, interior - carga.largo - 1))}
+                      </Text>
+                      <Box flexShrink={0}>
+                        <Text dimColor>{carga.tokens}</Text>
+                        {carga.barra !== null && <Text>{' '}</Text>}
+                        {carga.barra !== null && <Text color={colorDeContexto(pct ?? 0)}>{carga.barra.llenos}</Text>}
+                        {carga.barra !== null && <Text dimColor>{carga.barra.vacios}</Text>}
+                        {carga.porcentaje !== '' && (
+                          <Text color={colorDeContexto(pct ?? 0)} bold>{` ${carga.porcentaje}`}</Text>
+                        )}
+                      </Box>
+                    </Box>
+                    <Box>
+                      <Text color={COLOR_DE_ESTADO[estado]} bold>
+                        {partes.icono}
+                      </Text>
+                      <Text dimColor={estado === 'esperando'} wrap="truncate-end">{` ${partes.texto}`}</Text>
+                    </Box>
+                    {detalleDesplegado.map((linea, renglon) => (
+                      <Text
+                        key={`${nodo.clave}:detalle${renglon}`}
+                        bold={renglon === 0 || renglon === RENGLON_DEL_TITULO_DE_TEXTO}
+                        wrap="truncate-end"
+                      >
+                        {linea === '' ? ' ' : linea}
+                      </Text>
+                    ))}
+                  </Box>
+                </Button>
+              </Box>
+            )
+          })}
+        </Box>
+      </Box>
+    )
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANEL }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+
     const ctx: Contexto | null = await read($, contexto)
     const lista: ModeloUsado[] = await read($, modelos)
     const texto: string | null = await read($, version)
@@ -991,6 +1918,8 @@ export const register: Register = (on, options) => {
 
     return (
       <Box key="panel" flexDirection="column" {...altoCompleto}>
+        {/* una fila de aire: con la pestaña «Agentes» abierta, las pestañas quedan justo encima del logo */}
+        <Text>{' '}</Text>
         <Box>
           <Box flexDirection="column">
             <Text color="claude">{' ▐▛███▜▌'}</Text>
@@ -1143,6 +2072,9 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
               </Box>
             )}
+            <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+              Ver en grande
+            </Button>
           </Box>
         )}
 
