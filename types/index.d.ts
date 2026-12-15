@@ -99,6 +99,7 @@ declare module 'claude-code' {
       cambiosPorRevisar: boolean
       cuadro: number
       aviso: string | null
+      abierto: string | null
     }
   }
 }

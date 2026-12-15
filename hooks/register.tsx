@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, HookStream, Register, TurnStepChunk, TurnStepResult } from 'claude-code'
 
 import type {
   AgenteEnCurso,
@@ -41,6 +41,8 @@ const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } 
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
 const cuadro = atom({ plugin: 'contexto-lateral', key: 'cuadro' } as const, 0)
 const aviso = atom({ plugin: 'contexto-lateral', key: 'aviso' } as const, null)
+/** El agente cuya tarjeta está desplegada (con su detalle) en la vista de agentes. */
+const abierto = atom({ plugin: 'contexto-lateral', key: 'abierto' } as const, null)
 
 type Uso = {
   input_tokens: number
@@ -380,12 +382,16 @@ export const aplanarArbol = (raices: ReadonlyArray<NodoDeAgente>): FilaDeArbol[]
   return filas
 }
 
-/** Renglones que ocupa un nodo: la tarjeta de un agente (borde, dos líneas, borde) o la línea de una corrida. */
-export const altoDeNodo = (nodo: NodoDeAgente): number => (nodo.tipo === 'agente' ? 4 : 1)
+/** Renglones de la tarjeta de un agente: borde, tres líneas (modelo, tarea, actividad) y borde. */
+export const ALTO_DE_TARJETA = 5
+
+/** Renglones que ocupa un nodo: la tarjeta de un agente (más su detalle si está desplegada) o la línea de una corrida. */
+export const altoDeNodo = (nodo: NodoDeAgente, desplegado = false): number =>
+  nodo.tipo === 'agente' ? ALTO_DE_TARJETA + (desplegado ? ALTO_DE_DETALLE : 0) : 1
 
 /** Lo que va a la izquierda de un nodo en cada uno de sus renglones: las guías de sus ancestros y su propio codo. */
-export const guiasDeNodo = (fila: FilaDeArbol): string[] => {
-  const alto = altoDeNodo(fila.nodo)
+export const guiasDeNodo = (fila: FilaDeArbol, desplegado = false): string[] => {
+  const alto = altoDeNodo(fila.nodo, desplegado)
   const codo = alto === 1 ? 0 : 1
   const ancestros = fila.guias.map(sigue => (sigue ? '│  ' : '   ')).join('')
 
@@ -397,6 +403,188 @@ export const guiasDeNodo = (fila: FilaDeArbol): string[] => {
     // antes del codo la línea baja desde el padre; después sigue solo si quedan hermanos
     return `${ancestros}${renglon < codo || !fila.esUltimo ? '│  ' : '   '}`
   })
+}
+
+/** Lo que se sabe, en vivo, de lo que hace un agente: sale de los trozos de su stream y de sus llamadas a herramientas. */
+export type ActividadDeAgente = {
+  /** Lo último que escribió, en una sola línea. */
+  texto: string
+  /** Sus últimas llamadas a herramientas (`Bash: git status`), la más reciente al final. */
+  llamadas: string[]
+  /** Lo último que hizo: escribir, pensar o llamar a una herramienta; `null` si todavía no hizo nada. */
+  ultimo: 'texto' | 'pensando' | 'herramienta' | null
+}
+
+export const ACTIVIDAD_VACIA: ActividadDeAgente = { texto: '', llamadas: [], ultimo: null }
+
+/** Cuántos caracteres del final de lo que escribió se recuerdan. */
+export const COLA_DE_TEXTO = 600
+export const LLAMADAS_RECORDADAS = 6
+/** De cuántos agentes se recuerda la actividad a la vez: el más viejo se olvida, para no crecer sin tope. */
+export const AGENTES_CON_ACTIVIDAD = 100
+
+export const conTexto = (actividad: ActividadDeAgente, texto: string): ActividadDeAgente => ({
+  ...actividad,
+  texto: `${actividad.texto}${texto}`.replace(/\s+/g, ' ').slice(-COLA_DE_TEXTO),
+  ultimo: 'texto',
+})
+
+export const conPensando = (actividad: ActividadDeAgente): ActividadDeAgente => ({
+  ...actividad,
+  ultimo: 'pensando',
+})
+
+export const conLlamada = (actividad: ActividadDeAgente, llamada: string): ActividadDeAgente => ({
+  ...actividad,
+  llamadas: [...actividad.llamadas, llamada].slice(-LLAMADAS_RECORDADAS),
+  ultimo: 'herramienta',
+})
+
+/** Los campos de la entrada de una herramienta que mejor dicen qué hace, del más al menos útil. */
+const CAMPOS_DE_LLAMADA = ['command', 'pattern', 'file_path', 'path', 'url', 'query', 'description', 'prompt']
+
+/** `Bash: git status`, `Read: src/index.ts`: el nombre de la herramienta y lo que la entrada tenga de más claro. */
+export const resumenDeLlamada = (herramienta: string, entrada: Readonly<Record<string, unknown>>): string => {
+  const campo = CAMPOS_DE_LLAMADA.find(nombre => typeof entrada[nombre] === 'string' && entrada[nombre] !== '')
+  const detalle = campo === undefined ? '' : String(entrada[campo]).replace(/\s+/g, ' ').trim()
+
+  return recortar(detalle === '' ? herramienta : `${herramienta}: ${detalle}`, 80)
+}
+
+/** Lo último de un texto que entre en `ancho` columnas, con una elipsis delante si se cortó. */
+export const finalDe = (texto: string, ancho: number): string =>
+  texto.length <= ancho ? texto : `…${texto.slice(-Math.max(1, ancho - 1))}`
+
+/** La línea de actividad de la tarjeta: qué está haciendo el agente ahora. */
+export const lineaDeActividad = (actividad: ActividadDeAgente | undefined, ancho: number): string => {
+  if (actividad === undefined) {
+    return 'sin actividad todavía'
+  }
+
+  switch (actividad.ultimo) {
+    case 'texto':
+      return `✎ ${finalDe(actividad.texto.trim(), Math.max(2, ancho - 2))}`
+    case 'herramienta':
+      return recortar(`▸ ${actividad.llamadas.at(-1) ?? 'herramienta'}`, ancho)
+    case 'pensando':
+      return '… pensando'
+    default:
+      return 'sin actividad todavía'
+  }
+}
+
+/** Parte un texto en líneas de hasta `ancho` caracteres, por palabras, y se queda con las últimas. */
+export const envolver = (texto: string, ancho: number, maximoDeLineas: number): string[] => {
+  const lineas: string[] = []
+  let actual = ''
+
+  for (const palabra of texto.split(' ')) {
+    if (palabra === '') {
+      continue
+    }
+
+    const entera = palabra.length > ancho ? palabra.slice(0, ancho) : palabra
+
+    if (actual === '') {
+      actual = entera
+    } else if (actual.length + 1 + entera.length <= ancho) {
+      actual = `${actual} ${entera}`
+    } else {
+      lineas.push(actual)
+      actual = entera
+    }
+  }
+
+  if (actual !== '') {
+    lineas.push(actual)
+  }
+
+  return lineas.slice(-maximoDeLineas)
+}
+
+export const LINEAS_DE_LLAMADAS = 3
+export const LINEAS_DE_TEXTO = 3
+/** Renglones fijos del detalle de una tarjeta desplegada: el guía del árbol la acompaña renglón por renglón. */
+export const ALTO_DE_DETALLE = 1 + LINEAS_DE_LLAMADAS + 1 + LINEAS_DE_TEXTO
+/** En qué renglón del detalle empieza el título de «lo último que escribió»; el del renglón 0 es el de las llamadas. */
+export const RENGLON_DEL_TITULO_DE_TEXTO = 1 + LINEAS_DE_LLAMADAS
+
+const rellenar = (lineas: string[], cantidad: number): string[] =>
+  [...lineas, ...Array.from({ length: cantidad }, () => '')].slice(0, cantidad)
+
+/** El detalle de una tarjeta desplegada: siempre ALTO_DE_DETALLE líneas de hasta `ancho` caracteres. */
+export const lineasDeDetalle = (actividad: ActividadDeAgente | undefined, ancho: number): string[] => {
+  const llamadas = (actividad?.llamadas ?? []).slice(-LINEAS_DE_LLAMADAS).map(l => recortar(l, ancho))
+  const texto = actividad?.texto.trim() ?? ''
+  const escrito = envolver(texto.length >= COLA_DE_TEXTO ? `…${texto}` : texto, ancho, LINEAS_DE_TEXTO)
+
+  return [
+    'Últimas llamadas',
+    ...rellenar(llamadas.length === 0 ? ['(ninguna todavía)'] : llamadas, LINEAS_DE_LLAMADAS),
+    'Lo último que escribió',
+    ...rellenar(escrito.length === 0 ? ['(nada todavía)'] : escrito, LINEAS_DE_TEXTO),
+  ].map(linea => recortar(linea, ancho))
+}
+
+/**
+ * La actividad de cada agente, en memoria del módulo y no en un átomo: llega trozo a trozo, muchas
+ * veces por segundo, y un átomo redibujaría a cada trozo. La vista grande la lee en cada cuadro de su
+ * animación. Un reload la pierde y se vuelve a llenar sola.
+ */
+const actividades = new Map<string, ActividadDeAgente>()
+
+const anotarActividad = (id: string, cambio: (previa: ActividadDeAgente) => ActividadDeAgente) => {
+  const nueva = cambio(actividades.get(id) ?? ACTIVIDAD_VACIA)
+
+  // se vuelve a insertar: el último de la lista es el más reciente y el primero, el que se olvida
+  actividades.delete(id)
+  actividades.set(id, nueva)
+
+  if (actividades.size > AGENTES_CON_ACTIVIDAD) {
+    const masViejo = actividades.keys().next().value
+
+    if (masViejo !== undefined) {
+      actividades.delete(masViejo)
+    }
+  }
+}
+
+const anotarTrozo = (id: string, trozo: TurnStepChunk) => {
+  if (trozo.kind === 'text') {
+    anotarActividad(id, previa => conTexto(previa, trozo.text))
+  } else if (trozo.kind === 'thinking') {
+    anotarActividad(id, conPensando)
+  }
+}
+
+const anotarLlamada = (id: string, llamada: string) => {
+  anotarActividad(id, previa => conLlamada(previa, llamada))
+}
+
+const olvidarActividad = (id: string) => {
+  actividades.delete(id)
+}
+
+/** Lo que se sabe de lo que hace el agente: lo que escribió y las herramientas que llamó. */
+export const actividadDe = (id: string): ActividadDeAgente | undefined => actividades.get(id)
+
+/**
+ * Pasa los trozos del stream de un agente tal cual y anota lo que escribe, para mostrarlo en su
+ * tarjeta. Es el patrón de la doc para un hook que transforma un stream: `for await` y después
+ * `stream.result`.
+ */
+async function* observarPaso(flujo: HookStream<TurnStepChunk, TurnStepResult>, agenteId: string) {
+  for await (const trozo of flujo) {
+    try {
+      anotarTrozo(agenteId, trozo)
+    } catch {
+      // observar nunca debe romper el turno
+    }
+
+    yield trozo
+  }
+
+  return await flujo.result
 }
 
 /** Dónde se recuerdan, entre sesiones, las ventanas que el panel aprendió de cada modelo. */
@@ -733,6 +921,7 @@ const retirarAgente = async ($: EngineInterface, id: string) => {
   }
 
   await update($, agentes, lista => lista.filter(a => a.id !== id))
+  olvidarActividad(id)
 }
 
 /** Un agente que da pasos sin figurar en el panel: se lo repone solo si adoptarAgente lo permite. */
@@ -969,26 +1158,58 @@ export const anchoDeTarjeta = (columnas: number, nivel: number): number =>
   )
 
 /**
- * Lo que la vista dice cuando el motor no deja abrir una transcripción. Un agente de un workflow no
- * figura entre los que el motor sabe abrir («no agent under that id»): para él se indica dónde sí se
- * ve, y la razón del motor queda a la vista por si algún día es otra.
+ * Pone la transcripción de un agente (o, sin id, la de la sesión principal) en la vista principal.
+ * Dice si el motor la abrió: si no, el motivo queda en la vista, porque un toast se pierde si no se
+ * mira justo entonces.
  */
-export const avisoDeTranscripcion = (deny: string, esWorkflow: boolean): string =>
-  esWorkflow
-    ? `Un agente de un workflow no se abre desde acá: usá /workflows (↑↓ y Enter) para ver su detalle. (Motor: ${deny})`
-    : `No se pudo abrir la transcripción: ${deny}`
-
-/** Pone la transcripción de un agente (o, sin id, la de la sesión principal) en la vista principal. */
-const abrirTranscripcion = async ($: EngineInterface, agentId?: string, esWorkflow = false) => {
+const abrirTranscripcion = async ($: EngineInterface, agentId?: string): Promise<boolean> => {
   try {
     const resultado = await $.ui.view(agentId === undefined ? {} : { agentId })
-    // el aviso queda en la vista: un toast se pierde si no se mira justo entonces
     await update($, aviso, () =>
-      resultado.deny === undefined ? null : avisoDeTranscripcion(resultado.deny, esWorkflow),
+      resultado.deny === undefined ? null : `No se pudo abrir la transcripción: ${resultado.deny}`,
     )
+
+    return resultado.deny === undefined
   } catch {
     try {
       await update($, aviso, () => 'No se pudo abrir la transcripción.')
+    } catch {
+      // sin aviso: no hay nada que reparar
+    }
+
+    return false
+  }
+}
+
+/**
+ * Un clic en la tarjeta de un agente: su transcripción si el motor la abre y, si no, su detalle
+ * desplegado (otro clic lo pliega). A un agente de workflow no se le pide la transcripción: el motor
+ * contesta «no agent under that id», porque ninguna lista lo nombra.
+ */
+const alPulsarNodo = async ($: EngineInterface, agente: AgenteEnCurso) => {
+  try {
+    if (agente.esWorkflow) {
+      await update($, aviso, () => null)
+    } else if (await abrirTranscripcion($, agente.id)) {
+      return
+    }
+
+    await update($, abierto, actual => (actual === agente.id ? null : agente.id))
+  } catch {
+    // sin detalle: el próximo clic vuelve a intentarlo
+  }
+}
+
+/** El atajo a la vista de workflows del propio motor, donde se ve el detalle completo de cada agente. */
+const abrirWorkflows = async ($: EngineInterface) => {
+  try {
+    const resultado = await $.command.run({ command: 'workflows' })
+    await update($, aviso, () => (resultado.text ? `/workflows: ${resultado.text}` : null))
+  } catch (error) {
+    const motivo = error instanceof Error && error.message !== '' ? ` (${error.message})` : ''
+
+    try {
+      await update($, aviso, () => recortar(`No se pudo abrir /workflows desde acá.${motivo}`, 200))
     } catch {
       // sin aviso: no hay nada que reparar
     }
@@ -1117,7 +1338,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    const resultado = yield* next(e)
+    // de un agente se anota lo que va escribiendo (su tarjeta lo muestra); la sesión principal pasa sin tocarse
+    const resultado = e.agentId === undefined ? yield* next(e) : yield* observarPaso(next(e), e.agentId)
     const uso = resultado.usage
 
     if (uso) {
@@ -1157,6 +1379,19 @@ export const register: Register = (on, options) => {
   // La lista del motor es de la sesión (no del subagente): vale igual desde cualquiera de los dos Stop.
   on('classic.Stop', async ($, e, next) => {
     await reconciliarShells($, e.background_tasks)
+
+    return next(e)
+  })
+
+  // Lo que llama cada agente (también los de un workflow, que el motor no lista), para mostrarlo en su tarjeta.
+  on('tool.call', async ($, e, next) => {
+    try {
+      if (e.agentId !== undefined) {
+        anotarLlamada(e.agentId, resumenDeLlamada(e.tool, { ...e }))
+      }
+    } catch {
+      // observar nunca debe romper la herramienta
+    }
 
     return next(e)
   })
@@ -1224,6 +1459,7 @@ export const register: Register = (on, options) => {
     // solo esta vista lee el cuadro: por eso la animación no redibuja el panel acoplado
     const rueda = ruedaEnCuadro(await read($, cuadro))
     const nota: string | null = await read($, aviso)
+    const idAbierto: string | null = await read($, abierto)
     const ahora = await $.clock.now()
     const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
     const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
@@ -1241,8 +1477,13 @@ export const register: Register = (on, options) => {
           <Text dimColor>{` (${enCurso.length}) `}</Text>
           {enCurso.length > 0 && <Text color="claude">{rueda}</Text>}
         </Box>
-        <Text dimColor>{recortar('Tab y Enter, o un clic: ver la transcripción', columnas)}</Text>
+        <Text dimColor>{recortar('Tab y Enter, o un clic: ver qué hace el agente', columnas)}</Text>
         <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
+        {enCurso.some(a => a.esWorkflow) && (
+          <Button key="abrir-workflows" onPress={() => abrirWorkflows($)}>
+            Abrir /workflows
+          </Button>
+        )}
         {nota !== null && <Text color="warning">{nota}</Text>}
         <Text>{' '}</Text>
         <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
@@ -1253,7 +1494,9 @@ export const register: Register = (on, options) => {
         <Box key="arbol" flexDirection="column" overflowY="scroll">
           {filas.map(fila => {
             const { nodo } = fila
-            const guias = guiasDeNodo(fila)
+            // solo una tarjeta de agente se despliega: sus guías crecen con ella para que la rama no se corte
+            const desplegado = nodo.tipo === 'agente' && nodo.clave === idAbierto
+            const guias = guiasDeNodo(fila, desplegado)
             const margen = (
               <Box flexDirection="column">
                 {guias.map((guia, renglon) => (
@@ -1294,11 +1537,13 @@ export const register: Register = (on, options) => {
               agente.tokens === null
                 ? ' · esperando'
                 : ` · ${formatear(agente.tokens)}${pct === null ? '' : ` ${pct}%`}`
+            const actividad = actividadDe(agente.id)
+            const detalleDesplegado = desplegado ? lineasDeDetalle(actividad, interior) : []
 
             return (
               <Box key={`fila:${nodo.clave}`}>
                 {margen}
-                <Button key={`nodo:${nodo.clave}`} plain onPress={() => abrirTranscripcion($, agente.id, agente.esWorkflow)}>
+                <Button key={`nodo:${nodo.clave}`} plain onPress={() => alPulsarNodo($, agente)}>
                   <Box borderStyle="round" borderColor={color} paddingX={1} flexDirection="column" width={ancho}>
                     <Box>
                       <Text color={color} bold>
@@ -1312,6 +1557,18 @@ export const register: Register = (on, options) => {
                       </Text>
                       <Text dimColor>{cola}</Text>
                     </Box>
+                    <Text dimColor wrap="truncate-end">
+                      {lineaDeActividad(actividad, interior)}
+                    </Text>
+                    {detalleDesplegado.map((linea, renglon) => (
+                      <Text
+                        key={`${nodo.clave}:detalle${renglon}`}
+                        bold={renglon === 0 || renglon === RENGLON_DEL_TITULO_DE_TEXTO}
+                        wrap="truncate-end"
+                      >
+                        {linea === '' ? ' ' : linea}
+                      </Text>
+                    ))}
                   </Box>
                 </Button>
               </Box>

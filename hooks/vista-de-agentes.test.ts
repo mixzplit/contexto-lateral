@@ -3,16 +3,31 @@ import type { Engine } from 'claude-code/testing'
 
 import type { AgenteEnCurso } from '../types'
 import {
+  ACTIVIDAD_VACIA,
+  ALTO_DE_DETALLE,
+  ALTO_DE_TARJETA,
   ANCHO_MAXIMO_DE_TARJETA,
+  COLA_DE_TEXTO,
+  LINEAS_DE_LLAMADAS,
+  LINEAS_DE_TEXTO,
+  LLAMADAS_RECORDADAS,
   PASO_DE_ANIMACION_MS,
+  RENGLON_DEL_TITULO_DE_TEXTO,
   altoDeNodo,
   anchoDeTarjeta,
   aplanarArbol,
   armarArbolDeAgentes,
-  avisoDeTranscripcion,
+  conLlamada,
+  conPensando,
+  conTexto,
+  envolver,
   etiquetaDeAgente,
+  finalDe,
   formatearDuracion,
   guiasDeNodo,
+  lineaDeActividad,
+  lineasDeDetalle,
+  resumenDeLlamada,
   ruedaEnCuadro,
 } from './register'
 import type { FilaDeArbol } from './register'
@@ -117,10 +132,24 @@ describe('guías del árbol', () => {
     expect(filas.map(f => f.esUltimo)).toEqual([false, false, true, true])
     expect(filas.map(f => f.guias)).toEqual([[], [true], [true], []])
 
-    expect(guiasDeNodo(fila(filas, 0))).toEqual(['│  ', '├─ ', '│  ', '│  '])
-    expect(guiasDeNodo(fila(filas, 1))).toEqual(['│  │  ', '│  ├─ ', '│  │  ', '│  │  '])
-    expect(guiasDeNodo(fila(filas, 2))).toEqual(['│  │  ', '│  └─ ', '│     ', '│     '])
-    expect(guiasDeNodo(fila(filas, 3))).toEqual(['│  ', '└─ ', '   ', '   '])
+    expect(guiasDeNodo(fila(filas, 0))).toEqual(['│  ', '├─ ', '│  ', '│  ', '│  '])
+    expect(guiasDeNodo(fila(filas, 1))).toEqual(['│  │  ', '│  ├─ ', '│  │  ', '│  │  ', '│  │  '])
+    expect(guiasDeNodo(fila(filas, 2))).toEqual(['│  │  ', '│  └─ ', '│     ', '│     ', '│     '])
+    expect(guiasDeNodo(fila(filas, 3))).toEqual(['│  ', '└─ ', '   ', '   ', '   '])
+  })
+
+  test('una tarjeta desplegada alarga sus guías con su detalle sin cortar la rama de sus hermanos', () => {
+    const filas = aplanarArbol(armarArbolDeAgentes([agente('a'), agente('b')]))
+    const [primera, segunda] = [fila(filas, 0), fila(filas, 1)]
+
+    expect(altoDeNodo(primera.nodo, true)).toBe(ALTO_DE_TARJETA + ALTO_DE_DETALLE)
+    expect(guiasDeNodo(primera, true)).toHaveLength(ALTO_DE_TARJETA + ALTO_DE_DETALLE)
+    // la primera no es la última: su guía baja por todo el detalle hasta llegar a su hermana
+    expect(guiasDeNodo(primera, true).slice(2).every(g => g === '│  ')).toBe(true)
+    // la última cierra la rama y su detalle queda sin guía
+    expect(guiasDeNodo(segunda, true).slice(2).every(g => g === '   ')).toBe(true)
+    // plegada, vuelve a su alto de siempre
+    expect(guiasDeNodo(primera)).toHaveLength(ALTO_DE_TARJETA)
   })
 
   test('una corrida ocupa una sola línea y sus agentes cuelgan de ella', () => {
@@ -128,10 +157,10 @@ describe('guías del árbol', () => {
 
     expect(filas.map(f => f.nodo.tipo)).toEqual(['corrida', 'agente', 'agente'])
     expect(altoDeNodo(fila(filas, 0).nodo)).toBe(1)
-    expect(altoDeNodo(fila(filas, 1).nodo)).toBe(4)
+    expect(altoDeNodo(fila(filas, 1).nodo)).toBe(ALTO_DE_TARJETA)
     expect(guiasDeNodo(fila(filas, 0))).toEqual(['└─ '])
-    expect(guiasDeNodo(fila(filas, 1))).toEqual(['   │  ', '   ├─ ', '   │  ', '   │  '])
-    expect(guiasDeNodo(fila(filas, 2))).toEqual(['   │  ', '   └─ ', '      ', '      '])
+    expect(guiasDeNodo(fila(filas, 1))).toEqual(['   │  ', '   ├─ ', '   │  ', '   │  ', '   │  '])
+    expect(guiasDeNodo(fila(filas, 2))).toEqual(['   │  ', '   └─ ', '      ', '      ', '      '])
   })
 
   test('toda fila reparte tantos renglones de guía como alto tiene su nodo', () => {
@@ -169,19 +198,106 @@ describe('formato de la vista de agentes', () => {
     expect(anchoDeTarjeta(30, 5)).toBe(24)
   })
 
-  test('el aviso de una transcripción negada manda a /workflows solo para un agente de workflow', () => {
-    expect(avisoDeTranscripcion('sin vista', false)).toBe('No se pudo abrir la transcripción: sin vista')
-
-    const deWorkflow = avisoDeTranscripcion('no agent under that id', true)
-    expect(deWorkflow).toContain('/workflows')
-    // la razón literal del motor se conserva: si algún día es otra, no se la disfraza
-    expect(deWorkflow).toContain('no agent under that id')
-  })
-
   test('la etiqueta distingue un workflow de un agente en segundo plano', () => {
     expect(etiquetaDeAgente(agente('a'))).toBe('')
     expect(etiquetaDeAgente(agente('a', { enSegundoPlano: true }))).toBe(' [2º plano]')
     expect(etiquetaDeAgente(agente('a', { esWorkflow: true, enSegundoPlano: true }))).toBe(' [workflow]')
+  })
+})
+
+describe('actividad de los agentes', () => {
+  test('lo que escribe se junta en una sola línea y solo se recuerda el final', () => {
+    const a = conTexto(conTexto(ACTIVIDAD_VACIA, 'Hola\n'), '  mundo')
+
+    expect(a.texto).toBe('Hola mundo')
+    expect(a.ultimo).toBe('texto')
+
+    const larga = conTexto(ACTIVIDAD_VACIA, `${'x'.repeat(COLA_DE_TEXTO * 2)}FIN`)
+    expect(larga.texto).toHaveLength(COLA_DE_TEXTO)
+    expect(larga.texto.endsWith('FIN')).toBe(true)
+  })
+
+  test('las llamadas a herramientas se recuerdan hasta un tope, la más nueva al final', () => {
+    let a = ACTIVIDAD_VACIA
+
+    for (let i = 1; i <= LLAMADAS_RECORDADAS + 2; i += 1) {
+      a = conLlamada(a, `Bash: ${i}`)
+    }
+
+    expect(a.llamadas).toHaveLength(LLAMADAS_RECORDADAS)
+    expect(a.llamadas.at(-1)).toBe(`Bash: ${LLAMADAS_RECORDADAS + 2}`)
+    expect(a.ultimo).toBe('herramienta')
+    expect(conPensando(a).ultimo).toBe('pensando')
+    // escribir o pensar no borra lo que ya llamó
+    expect(conTexto(a, 'hola').llamadas).toEqual(a.llamadas)
+    expect(conPensando(a).llamadas).toEqual(a.llamadas)
+  })
+
+  test('el resumen de una llamada dice la herramienta y lo más claro de su entrada', () => {
+    expect(resumenDeLlamada('Bash', { command: 'git   status\n' })).toBe('Bash: git status')
+    expect(resumenDeLlamada('Read', { file_path: 'src/index.ts', limit: 20 })).toBe('Read: src/index.ts')
+    // de un Grep importa más el patrón que la carpeta
+    expect(resumenDeLlamada('Grep', { pattern: 'TODO', path: 'src' })).toBe('Grep: TODO')
+    expect(resumenDeLlamada('mcp__servidor__ping', {})).toBe('mcp__servidor__ping')
+    // un campo vacío o que no es texto no cuenta
+    expect(resumenDeLlamada('Bash', { command: '', description: 'listar' })).toBe('Bash: listar')
+    expect(resumenDeLlamada('Bash', { command: 42 })).toBe('Bash')
+    expect(resumenDeLlamada('Bash', { command: 'a'.repeat(200) })).toHaveLength(80)
+  })
+
+  test('la línea de actividad dice lo último que hizo el agente y cabe en la tarjeta', () => {
+    expect(lineaDeActividad(undefined, 30)).toBe('sin actividad todavía')
+    expect(lineaDeActividad(ACTIVIDAD_VACIA, 30)).toBe('sin actividad todavía')
+    expect(lineaDeActividad(conPensando(ACTIVIDAD_VACIA), 30)).toBe('… pensando')
+    expect(lineaDeActividad(conLlamada(ACTIVIDAD_VACIA, 'Bash: git status'), 30)).toBe('▸ Bash: git status')
+    expect(lineaDeActividad(conLlamada(ACTIVIDAD_VACIA, 'Bash: '.padEnd(100, 'x')), 30)).toHaveLength(30)
+
+    const escribiendo = lineaDeActividad(
+      conTexto(ACTIVIDAD_VACIA, 'una frase bastante larga que sigue y sigue'),
+      20,
+    )
+    expect(escribiendo).toHaveLength(20)
+    // se ve el final, que es lo más nuevo
+    expect(escribiendo.startsWith('✎ …')).toBe(true)
+    expect(escribiendo.endsWith('y sigue')).toBe(true)
+  })
+
+  test('el final de un texto lleva una elipsis solo si se cortó', () => {
+    expect(finalDe('corto', 10)).toBe('corto')
+    expect(finalDe('0123456789', 10)).toBe('0123456789')
+    expect(finalDe('0123456789', 6)).toBe('…56789')
+  })
+
+  test('el texto se envuelve por palabras y se queda con las últimas líneas', () => {
+    expect(envolver('uno dos tres cuatro cinco', 10, 5)).toEqual(['uno dos', 'tres', 'cuatro', 'cinco'])
+    expect(envolver('uno dos tres cuatro cinco', 10, 2)).toEqual(['cuatro', 'cinco'])
+    expect(envolver('', 10, 3)).toEqual([])
+    // una palabra más larga que la línea se corta en lugar de desbordarla
+    expect(envolver('supercalifragilistico', 8, 3)).toEqual(['supercal'])
+  })
+
+  test('el detalle ocupa siempre las mismas líneas, con o sin actividad', () => {
+    const vacio = lineasDeDetalle(undefined, 30)
+
+    expect(vacio).toHaveLength(ALTO_DE_DETALLE)
+    expect(vacio[0]).toBe('Últimas llamadas')
+    expect(vacio[1]).toBe('(ninguna todavía)')
+    expect(vacio[RENGLON_DEL_TITULO_DE_TEXTO]).toBe('Lo último que escribió')
+    expect(vacio[RENGLON_DEL_TITULO_DE_TEXTO + 1]).toBe('(nada todavía)')
+
+    let a = conTexto(ACTIVIDAD_VACIA, 'palabra '.repeat(200))
+
+    for (const llamada of ['Bash: a', 'Read: b', 'Grep: c', 'Edit: d']) {
+      a = conLlamada(a, llamada)
+    }
+
+    const lleno = lineasDeDetalle(a, 20)
+
+    expect(lleno).toHaveLength(ALTO_DE_DETALLE)
+    // solo caben las últimas tres llamadas, de la más vieja a la más nueva
+    expect(lleno.slice(1, 1 + LINEAS_DE_LLAMADAS)).toEqual(['Read: b', 'Grep: c', 'Edit: d'])
+    expect(lleno.slice(RENGLON_DEL_TITULO_DE_TEXTO + 1)).toHaveLength(LINEAS_DE_TEXTO)
+    expect(lleno.every(linea => linea.length <= 20)).toBe(true)
   })
 })
 
@@ -310,18 +426,220 @@ describe('vista de agentes en el panel', () => {
     await ui.unmount()
   })
 
-  test('en un agente de workflow, la vista manda a /workflows y no a una transcripción que el motor no tiene', async ($, on) => {
-    mock.clock(on)
-    conAgentes(on, { 'primero': 'w1' })
-    on('ui.view', () => ({ value: { deny: 'no agent under that id' } }))
+  const DETALLE = 'Últimas llamadas'
 
-    await $.agent.spawn({ ...SPAWN, description: 'primero', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+  test('un clic en un agente de workflow despliega su detalle sin pedirle su transcripción al motor; otro lo pliega', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'trabajador': 'wk1' })
+    const pedidos: unknown[] = []
+    on('ui.view', (_$, e) => {
+      pedidos.push(e)
+
+      return { value: {} }
+    })
+
+    await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
 
     const ui = await montar($)
-    await ui.press({ key: 'nodo:w1' })
-    expect(await ui.find({ type: 'Text', text: /usá \/workflows/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /no agent under that id/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeUndefined()
+
+    await ui.press({ key: 'nodo:wk1' })
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'Lo último que escribió' })).toBeDefined()
+    // el motor contesta «no agent under that id» a un agente de workflow: ni se le pregunta
+    expect(pedidos).toEqual([])
+
+    await ui.press({ key: 'nodo:wk1' })
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeUndefined()
     await ui.unmount()
+  })
+
+  test('un agente común cuya transcripción el motor abre no despliega nada', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'comun': 'cm1' })
+    on('ui.view', () => ({ value: {} }))
+
+    await $.agent.spawn({ ...SPAWN, description: 'comun' })
+
+    const ui = await montar($)
+    await ui.press({ key: 'nodo:cm1' })
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('si el motor no abre a un agente común, la vista dice por qué y despliega su detalle', async ($, on) => {
+    mock.clock(on)
+    conAgentes(on, { 'comun': 'cm2' })
+    on('ui.view', () => ({ value: { deny: 'sin vista' } }))
+
+    await $.agent.spawn({ ...SPAWN, description: 'comun' })
+
+    const ui = await montar($)
+    await ui.press({ key: 'nodo:cm2' })
+    expect(await ui.find({ type: 'Text', text: 'No se pudo abrir la transcripción: sin vista' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: DETALLE })).toBeDefined()
+    await ui.unmount()
+  })
+
+  describe('lo que hace cada agente', () => {
+    const USO = {
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      model: 'claude-haiku-4-5',
+    }
+
+    /** El motor escribe estos trozos y termina el paso; devuelve lo que un consumidor del stream ve pasar. */
+    const conTrozos = (on: Parameters<typeof mock.clock>[0], textos: string[]) => {
+      on('turn.step', async function* (_$, e) {
+        for (const text of textos) {
+          yield { kind: 'text' as const, index: 0, text }
+        }
+
+        return {
+          turnId: e.turnId,
+          index: e.index,
+          answer: textos.join(''),
+          toolUses: [],
+          stopReason: 'end_turn' as const,
+          usage: USO,
+        }
+      })
+    }
+
+    const paso = async ($: Engine, agentId?: string) => {
+      const vistos: unknown[] = []
+
+      for await (const trozo of $.turn.step({
+        turnId: `turno-${agentId ?? 'principal'}`,
+        index: 0,
+        model: 'claude-haiku-4-5',
+        messageCount: 1,
+        ...(agentId === undefined ? {} : { agentId }),
+      })) {
+        vistos.push(trozo)
+      }
+
+      return vistos
+    }
+
+    test('la tarjeta muestra lo que el agente va escribiendo y su detalle, el final de lo escrito', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'escritor': 'es1' })
+      conTrozos(on, ['Había una vez ', 'un faro\n', 'junto al mar'])
+
+      await $.agent.spawn({ ...SPAWN, description: 'escritor', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+      await paso($, 'es1')
+
+      const ui = await montar($)
+      expect(await ui.find({ type: 'Text', text: '✎ Había una vez un faro junto al mar' })).toBeDefined()
+
+      await ui.press({ key: 'nodo:es1' })
+      expect(await ui.find({ type: 'Text', text: 'Había una vez un faro junto al mar' })).toBeDefined()
+      await ui.unmount()
+    })
+
+    test('observar un paso no cambia lo que ve quien lo consume, sea de un agente o de la sesión principal', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'escritor': 'es2' })
+      conTrozos(on, ['uno', 'dos'])
+
+      await $.agent.spawn({ ...SPAWN, description: 'escritor' })
+
+      const deAgente = await paso($, 'es2')
+      const deLaPrincipal = await paso($)
+
+      expect(deAgente).toEqual([
+        { kind: 'text', index: 0, text: 'uno' },
+        { kind: 'text', index: 0, text: 'dos' },
+      ])
+      expect(deLaPrincipal).toEqual(deAgente)
+    })
+
+    test('las llamadas a herramientas de un agente de workflow se ven en su tarjeta', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'llamador': 'll1' })
+      on('tool.call', { tool: 'Bash' }, () => ({
+        result: { stdout: '', stderr: '', interrupted: false },
+      }))
+
+      await $.agent.spawn({ ...SPAWN, description: 'llamador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+      await $.tool.call({ tool: 'Bash', command: 'git status', agentId: 'll1' })
+      // la llamada de la sesión principal no se anota en ningún agente
+      await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+      const ui = await montar($)
+      expect(await ui.find({ type: 'Text', text: '▸ Bash: git status' })).toBeDefined()
+      // y la de la sesión principal no se coló en la tarjeta de nadie
+      expect(await ui.find({ type: 'Text', text: /Bash: ls/ })).toBeUndefined()
+      await ui.unmount()
+    })
+
+    test('anotar la actividad nunca rompe la herramienta: la llamada sigue su camino', async ($, on) => {
+      mock.clock(on)
+      on('tool.call', { tool: 'Bash' }, () => ({
+        result: { stdout: 'listo', stderr: '', interrupted: false },
+      }))
+
+      const resultado = await $.tool.call({ tool: 'Bash', command: 'echo listo', agentId: 'sin-tarjeta' })
+
+      expect(resultado).toMatchObject({ result: { stdout: 'listo' } })
+    })
+  })
+
+  describe('el atajo a /workflows', () => {
+    test('el botón solo aparece cuando hay agentes de workflow', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'comun': 'cm3', 'trabajador': 'wk3' })
+
+      await $.agent.spawn({ ...SPAWN, description: 'comun' })
+
+      const sin = await montar($)
+      expect(await sin.find({ key: 'abrir-workflows' })).toBeUndefined()
+      await sin.unmount()
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const con = await montar($)
+      expect(await con.find({ type: 'Button', text: 'Abrir /workflows' })).toBeDefined()
+      await con.unmount()
+    })
+
+    test('el botón pide al motor el comando /workflows', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'trabajador': 'wk4' })
+      const pedidos: Array<{ command: string; args: string }> = []
+      on('command.run', (_$, e) => {
+        pedidos.push(e)
+
+        return {}
+      })
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const ui = await montar($)
+      await ui.press({ key: 'abrir-workflows' })
+      expect(pedidos).toHaveLength(1)
+      expect(pedidos[0]).toMatchObject({ command: 'workflows', args: '' })
+      expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows/ })).toBeUndefined()
+      await ui.unmount()
+    })
+
+    test('si el motor no puede abrirlo, la vista lo dice en lugar de callar', async ($, on) => {
+      mock.clock(on)
+      conAgentes(on, { 'trabajador': 'wk5' })
+      on('command.run', () => {
+        throw new Error('no existe')
+      })
+
+      await $.agent.spawn({ ...SPAWN, description: 'trabajador', workflow: { runId: 'wf_abcdef123456', agentIndex: 1 } })
+
+      const ui = await montar($)
+      await ui.press({ key: 'abrir-workflows' })
+      expect(await ui.find({ type: 'Text', text: /No se pudo abrir \/workflows desde acá/ })).toBeDefined()
+      await ui.unmount()
+    })
   })
 
   test('el aviso se va cuando una transcripción sí se abre', async ($, on) => {
