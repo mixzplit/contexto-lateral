@@ -1478,6 +1478,13 @@ const ABRIR_AGENTES = { id: PANEL_DE_AGENTES, title: 'Agentes', columns: ANCHO_D
 /** La misma pestaña a ventana completa. Esc la devuelve al lateral: no la cierra, la pestaña se queda. */
 const ABRIR_VISTA_GRANDE = { ...ABRIR_AGENTES, placement: 'full' } as const
 
+/** El aviso cuando el motor no concede la ventana completa: no lo dice él, se nota en cómo dibuja el panel. */
+export const AVISO_SIN_VENTANA_COMPLETA =
+  'No se pudo ver en grande. Suele pasar con texto escrito en el prompt o un diálogo abierto.'
+
+/** Cuánto se espera a que el motor dibuje la vista grande antes de darla por negada. */
+export const PLAZO_DE_VENTANA_COMPLETA_MS = 1000
+
 /**
  * «Contexto» va primero, así su pestaña queda a la izquierda. El motor muestra la pestaña más nueva salvo que la
  * persona tenga otra, por eso «Contexto» pide el teclado: al escribir cualquier cosa vuelve solo al prompt. Hasta
@@ -1496,6 +1503,59 @@ const abrirPestanas = async ($: EngineInterface) => {
 
   await $.ui.open(recarga ? ABRIR : { ...ABRIR, focus: true })
   await $.ui.open(ABRIR_AGENTES)
+}
+
+/** Cómo dibujó el motor la pestaña «Agentes» desde la última vez que se pulsó «Ver en grande». */
+let comoQuedo: 'dock' | 'full' | undefined
+
+/**
+ * El botón «Ver en grande». Mientras un panel tiene el teclado (el que se acaba de pulsar), el motor niega la ventana
+ * completa y deja «Agentes» escondido detrás: el botón no hacía nada. Cerrar los paneles devuelve el teclado; se
+ * reabren en el mismo orden. Con texto en el prompt el motor la niega igual, pero «Agentes» queda a la vista.
+ */
+const verEnGrande = async ($: EngineInterface) => {
+  let conContexto = true
+
+  try {
+    conContexto = (await $.ui.panes()).some(panel => panel.id === PANEL)
+  } catch {
+    // sin la lista, se reabren los dos
+  }
+
+  for (const id of [PANEL_DE_AGENTES, PANEL]) {
+    try {
+      await $.ui.close({ id })
+    } catch {
+      // si no se pudo cerrar, la vista se pide igual
+    }
+  }
+
+  if (conContexto) {
+    await $.ui.open(ABRIR)
+  }
+
+  comoQuedo = undefined
+
+  try {
+    await update($, aviso, actual => (actual === AVISO_SIN_VENTANA_COMPLETA ? null : actual))
+  } catch {
+    // el aviso viejo no impide pedir la vista
+  }
+
+  await $.ui.open(ABRIR_VISTA_GRANDE)
+
+  try {
+    // sin pantalla completa el motor dibuja `inline`, que también puede ser la vista grande: solo `dock` es un no
+    $.clock.after(PLAZO_DE_VENTANA_COMPLETA_MS, () => {
+      if (comoQuedo === 'dock') {
+        void update($, aviso, () => AVISO_SIN_VENTANA_COMPLETA).catch(() => {
+          // sin aviso: no hay nada que reparar
+        })
+      }
+    })
+  } catch {
+    // sin temporizador no hay aviso
+  }
 }
 
 export const register: Register = (on, options) => {
@@ -1732,6 +1792,13 @@ export const register: Register = (on, options) => {
     const ahora = await $.clock.now()
     const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
     const grande = e.props.placement === 'full'
+
+    if (grande) {
+      comoQuedo = 'full'
+    } else if (e.props.placement === 'dock' && comoQuedo !== 'full') {
+      comoQuedo = 'dock'
+    }
+
     const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
 
     if (enCurso.length > 0) {
@@ -1778,7 +1845,7 @@ export const register: Register = (on, options) => {
         {grande ? (
           <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
         ) : (
-          <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+          <Button key="ver-agentes" onPress={() => verEnGrande($)}>
             Ver en grande
           </Button>
         )}
@@ -1787,7 +1854,7 @@ export const register: Register = (on, options) => {
             Abrir /workflows
           </Button>
         )}
-        {nota !== null && <Text color="warning">{nota}</Text>}
+        {nota !== null && !(grande && nota === AVISO_SIN_VENTANA_COMPLETA) && <Text color="warning">{nota}</Text>}
         <Text>{' '}</Text>
         <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
           {'● Sesión principal'}
@@ -2127,7 +2194,7 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
               </Box>
             )}
-            <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+            <Button key="ver-agentes" onPress={() => verEnGrande($)}>
               Ver en grande
             </Button>
           </Box>

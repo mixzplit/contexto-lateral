@@ -13,6 +13,8 @@ import {
   COLOR_DE_ESTADO,
   CUADROS_POR_RENGLON_DEL_PULSO,
   AVISO_DE_PEDIDO,
+  AVISO_SIN_VENTANA_COMPLETA,
+  PLAZO_DE_VENTANA_COMPLETA_MS,
   ICONO_DE_CORRIDA,
   ICONO_DE_ESTADO,
   PLAZO_DEL_AVISO_DE_PEDIDO_MS,
@@ -1149,6 +1151,97 @@ describe('vista de agentes en el panel', () => {
     // el motor muestra la pestaña más nueva salvo que la persona tenga otra: por eso solo «Contexto» pide el teclado
     expect(pedidos.find(p => p.id === 'contexto-lateral')?.focus).toBe(true)
     expect(pedidos.find(p => p.id === 'contexto-lateral-agentes')?.focus).toBeUndefined()
+  })
+
+  // pulsa «Ver en grande» y devuelve, en orden, lo que se cerró y se abrió
+  const pulsarVerEnGrande = async (
+    $: Engine,
+    on: Parameters<typeof mock.clock>[0],
+    abiertos: string[],
+    requestId?: string,
+  ) => {
+    mock.clock(on)
+    conAgentes(on, { 'agente padre': 'p1' })
+    const pasos: string[] = []
+    on('ui.panes', () => ({
+      value: abiertos.map(id => ({ id, title: id, isShown: false, isFocused: false, isPlaced: true })),
+    }))
+    on('ui.close', (_$, e) => {
+      pasos.push(`cerrar ${e.id}`)
+
+      return { value: undefined }
+    })
+    on('ui.open', (_$, e) => {
+      pasos.push(`abrir ${e.id}${e.placement === 'full' ? ' full' : ''}`)
+
+      return { value: { isPlaced: true } }
+    })
+
+    await $.agent.spawn({ ...SPAWN, description: 'agente padre' })
+    const ui = await montar($, 'dock', requestId)
+    await ui.press({ key: 'ver-agentes' })
+    await ui.unmount()
+
+    return pasos
+  }
+
+  test('«Ver en grande» suelta el teclado antes de pedir la ventana y conserva el orden de las pestañas', async ($, on) => {
+    const pasos = await pulsarVerEnGrande($, on, ['contexto-lateral', 'contexto-lateral-agentes'])
+
+    expect(pasos).toEqual([
+      'cerrar contexto-lateral-agentes',
+      'cerrar contexto-lateral',
+      'abrir contexto-lateral',
+      'abrir contexto-lateral-agentes full',
+    ])
+  })
+
+  test('«Ver en grande» no reabre un «Contexto» que la persona había cerrado', async ($, on) => {
+    const pasos = await pulsarVerEnGrande($, on, ['contexto-lateral-agentes'], 'contexto-lateral-agentes')
+
+    // los pasos exactos: sin cerrar antes, el botón de esta pestaña volvería a no hacer nada
+    expect(pasos).toEqual([
+      'cerrar contexto-lateral-agentes',
+      'cerrar contexto-lateral',
+      'abrir contexto-lateral-agentes full',
+    ])
+  })
+
+  // pulsa «Ver en grande» en la pestaña «Agentes» y la dibuja como lo haría el motor después, en cada `colocacion`
+  const pulsarYDibujar = async (
+    $: Engine,
+    on: Parameters<typeof mock.clock>[0],
+    colocaciones: Array<'dock' | 'full'>,
+  ) => {
+    const reloj = mock.clock(on)
+    conAgentes(on, {})
+    on('ui.panes', () => ({ value: [] }))
+    on('ui.close', () => ({ value: undefined }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+
+    const boton = await montar($, 'dock', 'contexto-lateral-agentes')
+    await boton.press({ key: 'ver-agentes' })
+    await boton.unmount()
+
+    for (const colocacion of colocaciones) {
+      const dibujo = await montar($, colocacion, 'contexto-lateral-agentes')
+      await dibujo.unmount()
+    }
+
+    await reloj.advance(PLAZO_DE_VENTANA_COMPLETA_MS)
+    const despues = await montar($, 'dock', 'contexto-lateral-agentes')
+    const aviso = await despues.find({ type: 'Text', text: AVISO_SIN_VENTANA_COMPLETA })
+    await despues.unmount()
+
+    return aviso
+  }
+
+  test('si el motor deja «Agentes» en el lateral, la pestaña explica por qué no se agrandó', async ($, on) => {
+    expect(await pulsarYDibujar($, on, ['dock'])).toBeDefined()
+  })
+
+  test('si la vista llegó a ventana completa, no avisa nada aunque después se vuelva con Esc', async ($, on) => {
+    expect(await pulsarYDibujar($, on, ['full', 'dock'])).toBeUndefined()
   })
 
   test('al recargar el mod con los paneles abiertos, «Contexto» no vuelve a pedir el teclado', async ($, on) => {
