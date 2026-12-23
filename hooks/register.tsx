@@ -1478,6 +1478,26 @@ const ABRIR_AGENTES = { id: PANEL_DE_AGENTES, title: 'Agentes', columns: ANCHO_D
 /** La misma pestaña a ventana completa. Esc la devuelve al lateral: no la cierra, la pestaña se queda. */
 const ABRIR_VISTA_GRANDE = { ...ABRIR_AGENTES, placement: 'full' } as const
 
+/**
+ * «Contexto» va primero, así su pestaña queda a la izquierda. El motor muestra la pestaña más nueva salvo que la
+ * persona tenga otra, por eso «Contexto» pide el teclado: al escribir cualquier cosa vuelve solo al prompt. Hasta
+ * entonces la flecha arriba y Shift+Tab no llegan al prompt.
+ */
+const abrirPestanas = async ($: EngineInterface) => {
+  // una recarga del mod vuelve a correr esto con los paneles ya abiertos: ahí pedir el teclado pisaría la pestaña
+  // que la persona estaba mirando
+  let recarga = false
+
+  try {
+    recarga = (await $.ui.panes()).some(panel => panel.id === PANEL || panel.id === PANEL_DE_AGENTES)
+  } catch {
+    // sin la lista, se trata como una sesión nueva
+  }
+
+  await $.ui.open(recarga ? ABRIR : { ...ABRIR, focus: true })
+  await $.ui.open(ABRIR_AGENTES)
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -1490,9 +1510,7 @@ export const register: Register = (on, options) => {
       description: 'Abre la vista de agentes: quién lanzó a quién, en vivo',
     })
 
-    // «Agentes» se abre primero: así «Contexto», que se abre último, es la pestaña que se ve al arrancar
-    void $.ui.open(ABRIR_AGENTES)
-    void $.ui.open(ABRIR)
+    void abrirPestanas($)
 
     $.clock.every(REVISION_DE_SHELLS_MS, () => {
       void reconciliarShells($)

@@ -1125,8 +1125,8 @@ describe('vista de agentes en el panel', () => {
     expect(delasAgentes.filter(p => p.placement === undefined).length).toBeGreaterThan(0)
   })
 
-  test('al abrir la sesión, la pestaña «Agentes» se abre antes que «Contexto» para que se vea «Contexto»', async ($, on) => {
-    const pedidos: Array<{ id: string }> = []
+  test('al abrir la sesión, «Contexto» es la primera pestaña y pide el teclado para quedar a la vista', async ($, on) => {
+    const pedidos: Array<{ id: string; focus?: true }> = []
     on('env.get', () => ({ value: undefined }))
     on('session.start', (_$, e) => ({ cwd: e.cwd }))
     on('command.register', () => ({ value: { command: 'contexto' } }))
@@ -1145,8 +1145,40 @@ describe('vista de agentes en el panel', () => {
     const ids = pedidos.map(p => p.id)
     expect(ids).toContain('contexto-lateral-agentes')
     expect(ids).toContain('contexto-lateral')
-    // el último que se abre es el que el motor muestra: debe ser el panel de siempre
-    expect(ids.indexOf('contexto-lateral-agentes')).toBeLessThan(ids.indexOf('contexto-lateral'))
+    expect(ids.indexOf('contexto-lateral')).toBeLessThan(ids.indexOf('contexto-lateral-agentes'))
+    // el motor muestra la pestaña más nueva salvo que la persona tenga otra: por eso solo «Contexto» pide el teclado
+    expect(pedidos.find(p => p.id === 'contexto-lateral')?.focus).toBe(true)
+    expect(pedidos.find(p => p.id === 'contexto-lateral-agentes')?.focus).toBeUndefined()
+  })
+
+  test('al recargar el mod con los paneles abiertos, «Contexto» no vuelve a pedir el teclado', async ($, on) => {
+    const pedidos: Array<{ id: string; focus?: true }> = []
+    on('env.get', () => ({ value: undefined }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('command.register', () => ({ value: { command: 'contexto' } }))
+    on('ui.panes', () => ({
+      value: ['contexto-lateral', 'contexto-lateral-agentes'].map(id => ({
+        id,
+        title: id,
+        isShown: false,
+        isFocused: false,
+        isPlaced: true,
+      })),
+    }))
+    on('ui.open', (_$, e) => {
+      pedidos.push(e)
+
+      return { value: { isPlaced: true } }
+    })
+    mock.clock(on)
+
+    await $.session.start({ cwd: 'C:\\trabajo\\mi-proyecto', surface: 'terminal', isInteractive: true })
+    for (let i = 0; i < 100; i += 1) {
+      await Promise.resolve()
+    }
+
+    expect(pedidos.map(p => p.id)).toContain('contexto-lateral')
+    expect(pedidos.find(p => p.focus)).toBeUndefined()
   })
 
   test('el logo queda una fila más abajo, para que las pestañas no lo pisen', async ($, on) => {
