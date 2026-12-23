@@ -36,6 +36,8 @@ const limites = atom({ plugin: 'contexto-lateral', key: 'limites' } as const, []
 const shells = atom({ plugin: 'contexto-lateral', key: 'shells' } as const, [])
 const mcp = atom({ plugin: 'contexto-lateral', key: 'mcp' } as const, null)
 const mcpConsultando = atom({ plugin: 'contexto-lateral', key: 'mcpConsultando' } as const, false)
+/** Los servidores MCP de la sesión tal como los publica el motor: cambia solo cuando uno se conecta o se cae. */
+const mcpDelMotor = atom({ plugin: 'engine', key: 'servers' } as const, undefined)
 const cambios = atom({ plugin: 'contexto-lateral', key: 'cambios' } as const, null)
 const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } as const, null)
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
@@ -1173,13 +1175,41 @@ export const servidoresMcp = (salida: string, conDePlugins = false): ServidorMcp
   })
 
 /**
- * No hay una lista de servidores en la API del motor: se pregunta a `claude mcp list`, que sale con 0 aunque haya
- * servidores caídos. Cualquier falla deja lo último que se leyó. Con CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC no se
- * consulta, porque la comprobación conecta con cada servidor.
+ * Los servidores que publica el motor y que se muestran, con el mismo criterio que la lista de la consola. El origen
+ * `dynamic` (los internos del motor y los de `--mcp-config`) queda afuera: `claude mcp list` tampoco los trae.
+ */
+export const servidoresDeLaSesion = (
+  servidores: ReadonlyArray<{ name: string; scope: string; state: string }>,
+  conDePlugins = false,
+): ServidorMcp[] =>
+  servidores.flatMap(({ name, scope, state }) => {
+    if (scope === 'dynamic' || !seMuestraElMcp(name, conDePlugins)) {
+      return []
+    }
+
+    const marca =
+      state === 'pending' ? { estado: 'conectando' as const } : state === 'disabled' ? { estado: 'apagado' as const } : {}
+
+    return [{ nombre: name, conectado: state === 'connected', ...marca }]
+  })
+
+const elMotorPublicaMcp = async ($: EngineInterface): Promise<boolean> => {
+  try {
+    return (await $.state.get({ plugin: 'engine', key: 'servers' })).value !== undefined
+  } catch {
+    return false
+  }
+}
+
+/**
+ * El respaldo para un motor que no publica sus servidores: se pregunta a `claude mcp list`, que sale con 0 aunque haya
+ * servidores caídos. Esa consulta abre conexiones nuevas, así que no ve que se haya caído la de esta sesión. Cualquier
+ * falla deja lo último que se leyó. Con CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC no se consulta, porque la
+ * comprobación conecta con cada servidor.
  */
 const refrescarMcp = async ($: EngineInterface, conDePlugins: boolean) => {
   try {
-    if (await sinTraficoInnecesario($)) {
+    if ((await elMotorPublicaMcp($)) || (await sinTraficoInnecesario($))) {
       return
     }
 
@@ -1897,7 +1927,10 @@ export const register: Register = (on, options) => {
     const reportados: LimiteDeUso[] = await read($, limites)
     const ahora = await $.clock.now()
     const enSegundoPlano = (await read($, shells)).filter(s => shellSigueEnCurso(s, ahora))
-    const servidores: ServidorMcp[] | null = await read($, mcp)
+    const delMotor = await read($, mcpDelMotor)
+    const servidores: ServidorMcp[] | null = delMotor
+      ? servidoresDeLaSesion(delMotor, options.mostrarMcpDePlugins === true)
+      : await read($, mcp)
     const consultandoMcp: boolean = await read($, mcpConsultando)
     // el aviso es solo para la primera lectura: con una lista ya dibujada, refrescarla no debe mover el panel
     const primeraLecturaDeMcp = servidores === null && consultandoMcp
@@ -2025,8 +2058,12 @@ export const register: Register = (on, options) => {
             {primeraLecturaDeMcp && <Text dimColor>Consultando estados…</Text>}
             {(servidores ?? []).map(s => (
               <Box key={s.nombre}>
-                <Text color={s.conectado ? 'success' : 'error'} bold>
-                  {s.conectado ? '✔ ' : '✘ '}
+                <Text
+                  color={s.estado ? undefined : s.conectado ? 'success' : 'error'}
+                  dimColor={s.estado !== undefined}
+                  bold={s.estado === undefined}
+                >
+                  {s.estado === 'conectando' ? '… ' : s.estado === 'apagado' ? '○ ' : s.conectado ? '✔ ' : '✘ '}
                 </Text>
                 <Text wrap="truncate-end">{recortar(s.nombre, Math.max(1, columnas - 2))}</Text>
               </Box>

@@ -9,6 +9,7 @@ import {
   RETIRADOS_RECORDADOS,
   REVISION_DE_CAMBIOS_MS,
   REVISION_DE_MCP_MS,
+  servidoresDeLaSesion,
   REVISION_DE_SHELLS_MS,
   VENTANA_DE_RETIRO_MS,
   acumular,
@@ -1770,6 +1771,82 @@ describe('servidores MCP', () => {
     expect(seMuestraElMcp('claude.ai Docs', true)).toBe(false)
     expect(seMuestraElMcp('notas', false)).toBe(true)
   })
+
+  const DEL_MOTOR = [
+    { name: 'plugin:equipo:chat', scope: 'plugin', state: 'needs-auth' },
+    { name: 'claude.ai Docs', scope: 'claudeai', state: 'connected' },
+    { name: 'interno', scope: 'dynamic', state: 'connected' },
+    { name: 'notas', scope: 'user', state: 'connected' },
+    { name: 'tablero', scope: 'project', state: 'failed' },
+    { name: 'wiki', scope: 'local', state: 'needs-auth' },
+    { name: 'agenda', scope: 'user', state: 'pending' },
+    { name: 'archivo', scope: 'user', state: 'disabled' },
+  ] as const
+
+  test('del estado de la sesión quedan los servidores de la persona, con cada estado', () => {
+    expect(servidoresDeLaSesion(DEL_MOTOR)).toEqual([
+      { nombre: 'notas', conectado: true },
+      { nombre: 'tablero', conectado: false },
+      { nombre: 'wiki', conectado: false },
+      { nombre: 'agenda', conectado: false, estado: 'conectando' },
+      { nombre: 'archivo', conectado: false, estado: 'apagado' },
+    ])
+    expect(servidoresDeLaSesion(DEL_MOTOR, true)[0]).toEqual({ nombre: 'plugin:equipo:chat', conectado: false })
+  })
+
+  test('si el motor publica el estado, el panel lo muestra al momento y no corre `claude mcp list`', async ($, on) => {
+    const reloj = mock.clock(on)
+    const { consultas } = conSesionMcp(on, () => ({ exitCode: 0, stdout: 'notas: n - ✔ Connected' }))
+    let estado: 'connected' | 'failed' = 'connected'
+    on('state.get', (_$, e, next) => {
+      // los tipos de un test solo conocen las claves del propio mod, no las del motor
+      const pedido = e as unknown as { plugin: string; key: string }
+
+      return pedido.plugin === 'engine' && pedido.key === 'servers'
+        ? { value: { value: [{ name: 'memoria', scope: 'user', state: estado }], version: estado === 'failed' ? 2 : 1 } }
+        : next(e)
+    })
+
+    await iniciar($)
+    await reloj.advance(REVISION_DE_MCP_MS)
+
+    const antes = await montar($)
+    expect(await antes.find({ type: 'Text', text: '✔ ' })).toBeDefined()
+    await antes.unmount()
+
+    estado = 'failed'
+    const despues = await montar($)
+    expect(await despues.find({ type: 'Text', text: '✘ ' })).toBeDefined()
+    expect(await despues.find({ type: 'Text', text: 'memoria' })).toBeDefined()
+    expect(await despues.find({ type: 'Text', text: '✔ ' })).toBeUndefined()
+    await despues.unmount()
+    expect(consultas.cuenta).toBe(0)
+  })
+
+  test(
+    'con la opción de plugins, el estado del motor dibuja cada marca: conectando, apagado y caído',
+    { options: { mostrarMcpDePlugins: true } },
+    async ($, on) => {
+      mock.clock(on)
+      conSesionMcp(on, () => ({ exitCode: 0, stdout: '' }))
+      on('state.get', (_$, e, next) => {
+        const pedido = e as unknown as { plugin: string; key: string }
+
+        return pedido.plugin === 'engine' && pedido.key === 'servers'
+          ? { value: { value: [...DEL_MOTOR], version: 1 } }
+          : next(e)
+      })
+
+      await iniciar($)
+
+      const ui = await montar($)
+      expect(await ui.find({ type: 'Text', text: 'plugin:equipo:chat' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: '… ' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: '○ ' })).toBeDefined()
+      expect(await ui.findAll({ type: 'Text', text: /^✘ $/ })).toHaveLength(3)
+      await ui.unmount()
+    },
+  )
 
   test('una marca deformada por la consola no cambia el estado, y las líneas con CRLF se leen igual', () => {
     const salida =

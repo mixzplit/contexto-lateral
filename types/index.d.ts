@@ -62,10 +62,11 @@ export type ShellEnSegundoPlano = {
   visto: number
 }
 
-/** Un servidor MCP instalado por la persona y si `claude mcp list` lo dio por conectado. */
+/** Un servidor MCP instalado por la persona y si está conectado; `estado` distingue lo que no es una caída. */
 export type ServidorMcp = {
   nombre: string
   conectado: boolean
+  estado?: 'conectando' | 'apagado'
 }
 
 /** Una entrada de `background_tasks` del hook Stop, con la forma de `BackgroundTaskSummary` (el contrato no puede importar). */
