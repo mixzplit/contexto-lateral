@@ -36,6 +36,8 @@ const limites = atom({ plugin: 'contexto-lateral', key: 'limites' } as const, []
 const shells = atom({ plugin: 'contexto-lateral', key: 'shells' } as const, [])
 const mcp = atom({ plugin: 'contexto-lateral', key: 'mcp' } as const, null)
 const mcpConsultando = atom({ plugin: 'contexto-lateral', key: 'mcpConsultando' } as const, false)
+/** Los servidores MCP de la sesión tal como los publica el motor: cambia solo cuando uno se conecta o se cae. */
+const mcpDelMotor = atom({ plugin: 'engine', key: 'servers' } as const, undefined)
 const cambios = atom({ plugin: 'contexto-lateral', key: 'cambios' } as const, null)
 const baseDeCambios = atom({ plugin: 'contexto-lateral', key: 'baseDeCambios' } as const, null)
 const cambiosPorRevisar = atom({ plugin: 'contexto-lateral', key: 'cambiosPorRevisar' } as const, false)
@@ -1173,13 +1175,41 @@ export const servidoresMcp = (salida: string, conDePlugins = false): ServidorMcp
   })
 
 /**
- * No hay una lista de servidores en la API del motor: se pregunta a `claude mcp list`, que sale con 0 aunque haya
- * servidores caídos. Cualquier falla deja lo último que se leyó. Con CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC no se
- * consulta, porque la comprobación conecta con cada servidor.
+ * Los servidores que publica el motor y que se muestran, con el mismo criterio que la lista de la consola. El origen
+ * `dynamic` (los internos del motor y los de `--mcp-config`) queda afuera: `claude mcp list` tampoco los trae.
+ */
+export const servidoresDeLaSesion = (
+  servidores: ReadonlyArray<{ name: string; scope: string; state: string }>,
+  conDePlugins = false,
+): ServidorMcp[] =>
+  servidores.flatMap(({ name, scope, state }) => {
+    if (scope === 'dynamic' || !seMuestraElMcp(name, conDePlugins)) {
+      return []
+    }
+
+    const marca =
+      state === 'pending' ? { estado: 'conectando' as const } : state === 'disabled' ? { estado: 'apagado' as const } : {}
+
+    return [{ nombre: name, conectado: state === 'connected', ...marca }]
+  })
+
+const elMotorPublicaMcp = async ($: EngineInterface): Promise<boolean> => {
+  try {
+    return (await $.state.get({ plugin: 'engine', key: 'servers' })).value !== undefined
+  } catch {
+    return false
+  }
+}
+
+/**
+ * El respaldo para un motor que no publica sus servidores: se pregunta a `claude mcp list`, que sale con 0 aunque haya
+ * servidores caídos. Esa consulta abre conexiones nuevas, así que no ve que se haya caído la de esta sesión. Cualquier
+ * falla deja lo último que se leyó. Con CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC no se consulta, porque la
+ * comprobación conecta con cada servidor.
  */
 const refrescarMcp = async ($: EngineInterface, conDePlugins: boolean) => {
   try {
-    if (await sinTraficoInnecesario($)) {
+    if ((await elMotorPublicaMcp($)) || (await sinTraficoInnecesario($))) {
       return
     }
 
@@ -1448,6 +1478,86 @@ const ABRIR_AGENTES = { id: PANEL_DE_AGENTES, title: 'Agentes', columns: ANCHO_D
 /** La misma pestaña a ventana completa. Esc la devuelve al lateral: no la cierra, la pestaña se queda. */
 const ABRIR_VISTA_GRANDE = { ...ABRIR_AGENTES, placement: 'full' } as const
 
+/** El aviso cuando el motor no concede la ventana completa: no lo dice él, se nota en cómo dibuja el panel. */
+export const AVISO_SIN_VENTANA_COMPLETA =
+  'No se pudo ver en grande. Suele pasar con texto escrito en el prompt o un diálogo abierto.'
+
+/** Cuánto se espera a que el motor dibuje la vista grande antes de darla por negada. */
+export const PLAZO_DE_VENTANA_COMPLETA_MS = 1000
+
+/**
+ * «Contexto» va primero, así su pestaña queda a la izquierda. El motor muestra la pestaña más nueva salvo que la
+ * persona tenga otra, por eso «Contexto» pide el teclado: al escribir cualquier cosa vuelve solo al prompt. Hasta
+ * entonces la flecha arriba y Shift+Tab no llegan al prompt.
+ */
+const abrirPestanas = async ($: EngineInterface) => {
+  // una recarga del mod vuelve a correr esto con los paneles ya abiertos: ahí pedir el teclado pisaría la pestaña
+  // que la persona estaba mirando
+  let recarga = false
+
+  try {
+    recarga = (await $.ui.panes()).some(panel => panel.id === PANEL || panel.id === PANEL_DE_AGENTES)
+  } catch {
+    // sin la lista, se trata como una sesión nueva
+  }
+
+  await $.ui.open(recarga ? ABRIR : { ...ABRIR, focus: true })
+  await $.ui.open(ABRIR_AGENTES)
+}
+
+/** Cómo dibujó el motor la pestaña «Agentes» desde la última vez que se pulsó «Ver en grande». */
+let comoQuedo: 'dock' | 'full' | undefined
+
+/**
+ * El botón «Ver en grande». Mientras un panel tiene el teclado (el que se acaba de pulsar), el motor niega la ventana
+ * completa y deja «Agentes» escondido detrás: el botón no hacía nada. Cerrar los paneles devuelve el teclado; se
+ * reabren en el mismo orden. Con texto en el prompt el motor la niega igual, pero «Agentes» queda a la vista.
+ */
+const verEnGrande = async ($: EngineInterface) => {
+  let conContexto = true
+
+  try {
+    conContexto = (await $.ui.panes()).some(panel => panel.id === PANEL)
+  } catch {
+    // sin la lista, se reabren los dos
+  }
+
+  for (const id of [PANEL_DE_AGENTES, PANEL]) {
+    try {
+      await $.ui.close({ id })
+    } catch {
+      // si no se pudo cerrar, la vista se pide igual
+    }
+  }
+
+  if (conContexto) {
+    await $.ui.open(ABRIR)
+  }
+
+  comoQuedo = undefined
+
+  try {
+    await update($, aviso, actual => (actual === AVISO_SIN_VENTANA_COMPLETA ? null : actual))
+  } catch {
+    // el aviso viejo no impide pedir la vista
+  }
+
+  await $.ui.open(ABRIR_VISTA_GRANDE)
+
+  try {
+    // sin pantalla completa el motor dibuja `inline`, que también puede ser la vista grande: solo `dock` es un no
+    $.clock.after(PLAZO_DE_VENTANA_COMPLETA_MS, () => {
+      if (comoQuedo === 'dock') {
+        void update($, aviso, () => AVISO_SIN_VENTANA_COMPLETA).catch(() => {
+          // sin aviso: no hay nada que reparar
+        })
+      }
+    })
+  } catch {
+    // sin temporizador no hay aviso
+  }
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -1460,9 +1570,7 @@ export const register: Register = (on, options) => {
       description: 'Abre la vista de agentes: quién lanzó a quién, en vivo',
     })
 
-    // «Agentes» se abre primero: así «Contexto», que se abre último, es la pestaña que se ve al arrancar
-    void $.ui.open(ABRIR_AGENTES)
-    void $.ui.open(ABRIR)
+    void abrirPestanas($)
 
     $.clock.every(REVISION_DE_SHELLS_MS, () => {
       void reconciliarShells($)
@@ -1684,6 +1792,13 @@ export const register: Register = (on, options) => {
     const ahora = await $.clock.now()
     const columnas = e.props.bodyColumns ?? ANCHO_DEL_PANEL
     const grande = e.props.placement === 'full'
+
+    if (grande) {
+      comoQuedo = 'full'
+    } else if (e.props.placement === 'dock' && comoQuedo !== 'full') {
+      comoQuedo = 'dock'
+    }
+
     const filas = aplanarArbol(armarArbolDeAgentes(enCurso))
 
     if (enCurso.length > 0) {
@@ -1730,7 +1845,7 @@ export const register: Register = (on, options) => {
         {grande ? (
           <Text dimColor>{recortar('Esc: volver al panel', columnas)}</Text>
         ) : (
-          <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+          <Button key="ver-agentes" onPress={() => verEnGrande($)}>
             Ver en grande
           </Button>
         )}
@@ -1739,7 +1854,7 @@ export const register: Register = (on, options) => {
             Abrir /workflows
           </Button>
         )}
-        {nota !== null && <Text color="warning">{nota}</Text>}
+        {nota !== null && !(grande && nota === AVISO_SIN_VENTANA_COMPLETA) && <Text color="warning">{nota}</Text>}
         <Text>{' '}</Text>
         <Button key="sesion-principal" plain onPress={() => abrirTranscripcion($)}>
           {'● Sesión principal'}
@@ -1897,7 +2012,10 @@ export const register: Register = (on, options) => {
     const reportados: LimiteDeUso[] = await read($, limites)
     const ahora = await $.clock.now()
     const enSegundoPlano = (await read($, shells)).filter(s => shellSigueEnCurso(s, ahora))
-    const servidores: ServidorMcp[] | null = await read($, mcp)
+    const delMotor = await read($, mcpDelMotor)
+    const servidores: ServidorMcp[] | null = delMotor
+      ? servidoresDeLaSesion(delMotor, options.mostrarMcpDePlugins === true)
+      : await read($, mcp)
     const consultandoMcp: boolean = await read($, mcpConsultando)
     // el aviso es solo para la primera lectura: con una lista ya dibujada, refrescarla no debe mover el panel
     const primeraLecturaDeMcp = servidores === null && consultandoMcp
@@ -2025,8 +2143,12 @@ export const register: Register = (on, options) => {
             {primeraLecturaDeMcp && <Text dimColor>Consultando estados…</Text>}
             {(servidores ?? []).map(s => (
               <Box key={s.nombre}>
-                <Text color={s.conectado ? 'success' : 'error'} bold>
-                  {s.conectado ? '✔ ' : '✘ '}
+                <Text
+                  color={s.estado ? undefined : s.conectado ? 'success' : 'error'}
+                  dimColor={s.estado !== undefined}
+                  bold={s.estado === undefined}
+                >
+                  {s.estado === 'conectando' ? '… ' : s.estado === 'apagado' ? '○ ' : s.conectado ? '✔ ' : '✘ '}
                 </Text>
                 <Text wrap="truncate-end">{recortar(s.nombre, Math.max(1, columnas - 2))}</Text>
               </Box>
@@ -2072,7 +2194,7 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
               </Box>
             )}
-            <Button key="ver-agentes" onPress={() => $.ui.open(ABRIR_VISTA_GRANDE)}>
+            <Button key="ver-agentes" onPress={() => verEnGrande($)}>
               Ver en grande
             </Button>
           </Box>
