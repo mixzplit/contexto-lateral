@@ -2632,6 +2632,57 @@ describe('ventana de contexto de los agentes', () => {
     }
   }
 
+  // lo que el motor manda cuando un agente usa una herramienta o termina, con la ventana de su modelo
+  const DE_AGENTE = { agent_id: 'a2', model: MODELO, context_window: { context_window_size: 200_000 } }
+
+  const usarHerramienta = ($: Engine) =>
+    $.classic.PostToolUse({ ...DE_AGENTE, tool_name: 'Read', tool_input: {}, tool_response: '', tool_use_id: 't1' })
+
+  test('un agente de workflow cuyo modelo nunca fue principal muestra su barra con su primera herramienta', async ($, on) => {
+    const datos = conAlmacen(on)
+    conAgente(on)
+    on('classic.PostToolUse', () => ({}))
+
+    await $.agent.spawn({ ...SPAWN, workflow: { runId: 'wf_abc123', agentIndex: 1 } })
+    await pasoDelAgente($)
+    await usarHerramienta($)
+
+    const ui = await montar($)
+    expect((await ui.find({ type: 'Text', text: ' 55%' }))?.props.color).toBe('success')
+    expect(await ui.find({ type: 'Text', text: /110\.0k de 200\.0k tokens/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Sin barra/ })).toBeUndefined()
+    // los agentes corren en paralelo: lo que enseñan queda en la sesión, sin escrituras que puedan pisarse
+    expect(datos.get('ventanas')).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('un agente que termina deja la ventana de su modelo para los siguientes', async ($, on) => {
+    conAgente(on)
+    on('classic.SubagentStop', () => ({}))
+
+    await $.agent.spawn(SPAWN)
+    await $.classic.SubagentStop({ ...DE_AGENTE, stop_hook_active: false, agent_transcript_path: '', agent_type: 'Explore' })
+    await $.agent.spawn(SPAWN)
+    await pasoDelAgente($)
+
+    const ui = await montar($)
+    expect(await ui.find({ type: 'Text', text: /110\.0k de 200\.0k tokens/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('una ventana que enseñó un agente se guarda igual cuando ese modelo corre como principal', async ($, on) => {
+    const datos = conAlmacen(on)
+    conAgente(on)
+    on('classic.PostToolUse', () => ({}))
+
+    await $.agent.spawn(SPAWN)
+    await usarHerramienta($)
+    await medirPrincipal($)
+    await pasoPrincipal($)
+
+    expect(datos.get('ventanas')).toEqual({ [MODELO]: 200_000 })
+  })
+
   test('la ventana que se aprende de un modelo principal se guarda', async ($, on) => {
     const datos = conAlmacen(on)
     conAgente(on)
@@ -2701,7 +2752,7 @@ describe('ventana de contexto de los agentes', () => {
     const ui = await montar($)
     expect(await ui.find({ type: 'Text', text: /110\.0k tokens · ventana sin dato/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Sin barra: ventana del modelo sin dato/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /Se aprende cuando corre como principal/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Llega con su primera herramienta/ })).toBeDefined()
     await ui.unmount()
   })
 

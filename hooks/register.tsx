@@ -250,7 +250,7 @@ export const adoptarAgente = (datos: {
   }
 }
 
-/** La API no da la ventana de un modelo: solo se conoce la de los que el panel vio como modelo principal. */
+/** Sin la ventana del modelo (del principal, o informada por un agente suyo) no se inventa un porcentaje. */
 export const porcentajeDeAgente = (
   agente: AgenteEnCurso,
   conocidas: Record<string, number>,
@@ -783,6 +783,32 @@ const recordarVentana = async ($: EngineInterface, modelo: string, ventana: numb
 
   if (guardadas[modelo] !== ventana) {
     await $.store.set(CLAVE_DE_VENTANAS, { ...guardadas, [modelo]: ventana })
+  }
+}
+
+/**
+ * El motor manda la ventana del modelo de un agente cuando este usa una herramienta y cuando termina. Se anota solo
+ * en la sesión: los agentes corren en paralelo y dos escrituras de lo guardado a la vez podrían pisarse.
+ */
+const aprenderVentanaDeAgente = async (
+  $: EngineInterface,
+  e: { agent_id?: string; model?: string; context_window?: { context_window_size: number } },
+) => {
+  const ventana = e.context_window?.context_window_size
+
+  if (e.agent_id === undefined || !ventana) {
+    return
+  }
+
+  try {
+    // con el id de modelo que el panel ya tiene del agente: el de este aviso puede traer el sufijo [1m]
+    const modelo = (await read($, agentes)).find(a => a.id === e.agent_id)?.modelo ?? e.model
+
+    if (modelo && (await read($, ventanas))[modelo] !== ventana) {
+      await update($, ventanas, previas => ({ ...previas, [modelo]: ventana }))
+    }
+  } catch {
+    // observar nunca debe romper nada
   }
 }
 
@@ -1719,10 +1745,13 @@ export const register: Register = (on, options) => {
           }
         } else {
           const ctx = await read($, contexto)
-          const conocidas = await read($, ventanas)
 
-          if (ctx && conocidas[uso.model] !== ctx.window) {
-            await update($, ventanas, previas => ({ ...previas, [uso.model]: ctx.window }))
+          if (ctx) {
+            if ((await read($, ventanas))[uso.model] !== ctx.window) {
+              await update($, ventanas, previas => ({ ...previas, [uso.model]: ctx.window }))
+            }
+
+            // aparte del `if`: un agente pudo anotarla antes, y eso no la guarda
             await recordarVentana($, uso.model, ctx.window)
           }
         }
@@ -1732,7 +1761,15 @@ export const register: Register = (on, options) => {
     }
   })
 
+  // un agente de workflow no figura en `$.agent.list()`: su ventana solo llega por estos avisos
+  on('classic.PostToolUse', async ($, e, next) => {
+    await aprenderVentanaDeAgente($, e)
+
+    return next(e)
+  })
+
   on('classic.SubagentStop', async ($, e, next) => {
+    await aprenderVentanaDeAgente($, e)
     await retirarAgente($, e.agent_id)
     await reconciliarShells($, e.background_tasks)
 
@@ -2227,7 +2264,7 @@ export const register: Register = (on, options) => {
             {enCurso.some(a => a.tokens !== null && !conocidas[a.modelo]) && (
               <Box flexDirection="column">
                 <Text dimColor>{`\n${recortar('Sin barra: ventana del modelo sin dato.', columnas)}`}</Text>
-                <Text dimColor>{recortar('Se aprende cuando corre como principal.', columnas)}</Text>
+                <Text dimColor>{recortar('Llega con su primera herramienta.', columnas)}</Text>
               </Box>
             )}
             <Button key="ver-agentes" onPress={() => verEnGrande($)}>
