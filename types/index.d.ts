@@ -82,6 +82,7 @@ declare module 'claude-code' {
   interface PluginState {
     'contexto-lateral': {
       contexto: Contexto | null
+      compactacion: number | null
       modelos: ModeloUsado[]
       version: string | null
       modVersion: string | null
