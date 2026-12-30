@@ -1,4 +1,4 @@
-import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register, SessionContextBreakdown } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
@@ -348,6 +348,41 @@ describe('panel', () => {
       expect(llenos?.props.color).toBe(color)
       await ui.unmount()
     }
+  })
+
+  test('con una ventana de compactación menor que la del modelo, la barra mide contra ella como /context', async ($, on) => {
+    const pedidos: unknown[] = []
+    on('session.measure', (_$, e) => ({ changed: e.changed }))
+    on('session.usage', (_$, e) => {
+      pedidos.push(e.breakdown)
+
+      return {
+        value: {
+          startedAt: 0,
+          rateLimits: [],
+          context: { window: 1_000_000, breakdown: { rawMaxTokens: 400_000 } as unknown as SessionContextBreakdown },
+        },
+      }
+    })
+    mock.clock(on)
+
+    await $.session.measure({
+      context: { tokens: 92_800, window: 1_000_000, percent: 9 },
+      rateLimits: [],
+      changed: ['context'],
+    })
+
+    // la ventana de compactación se pide en segundo plano
+    for (let i = 0; i < 100; i += 1) {
+      await Promise.resolve()
+    }
+
+    const ui = await montar($)
+    expect((await ui.find({ type: 'Text', text: '23%' }))?.props.color).toBe('success')
+    expect(await ui.find({ type: 'Text', text: '92.8k de 400.0k tokens' })).toBeDefined()
+    // `summary` calcula en la máquina; `full` le pediría conteos de tokens a la API
+    expect(pedidos).toEqual(['summary'])
+    await ui.unmount()
   })
 
   test('un turno suma el modelo con su color y los tokens', async ($, on) => {

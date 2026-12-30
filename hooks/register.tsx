@@ -23,6 +23,7 @@ const PANEL = 'contexto-lateral'
 const PANEL_DE_AGENTES = 'contexto-lateral-agentes'
 
 const contexto = atom({ plugin: 'contexto-lateral', key: 'contexto' } as const, null)
+const compactacion = atom({ plugin: 'contexto-lateral', key: 'compactacion' } as const, null)
 const modelos = atom({ plugin: 'contexto-lateral', key: 'modelos' } as const, [])
 const version = atom({ plugin: 'contexto-lateral', key: 'version' } as const, null)
 const modVersion = atom({ plugin: 'contexto-lateral', key: 'modVersion' } as const, null)
@@ -65,6 +66,18 @@ export const colorDeModelo = (id: string): string =>
 
 export const colorDeContexto = (percent: number): string =>
   percent >= 85 ? 'error' : percent >= 60 ? 'warning' : 'success'
+
+/**
+ * El llenado que muestra la barra. El motor da la ventana del modelo, pero `/context` mide contra la de compactación
+ * cuando es menor: en ese caso el porcentaje se recalcula sobre ella.
+ */
+export const llenadoDeContexto = (ctx: Contexto, deCompactacion: number | null): Contexto => {
+  if (ctx.tokens === undefined || deCompactacion === null || deCompactacion >= ctx.window) {
+    return ctx
+  }
+
+  return { tokens: ctx.tokens, window: deCompactacion, percent: Math.min(100, Math.round((ctx.tokens / deCompactacion) * 100)) }
+}
 
 export const formatear = (n: number): string =>
   n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n)
@@ -730,6 +743,20 @@ async function* observarPaso(flujo: HookStream<TurnStepChunk, TurnStepResult>, a
   }
 
   return await flujo.result
+}
+
+/** `summary` calcula el desglose en la máquina, sin pedirle nada a la API. */
+const revisarCompactacion = async ($: EngineInterface) => {
+  try {
+    const { context } = await $.session.usage({ breakdown: 'summary' })
+    const ventana = context.breakdown?.rawMaxTokens
+
+    if (ventana) {
+      await update($, compactacion, () => ventana)
+    }
+  } catch {
+    // sin desglose: la barra sigue con lo último leído, o con la ventana del modelo
+  }
 }
 
 /** Dónde se recuerdan, entre sesiones, las ventanas que el panel aprendió de cada modelo. */
@@ -1610,6 +1637,8 @@ export const register: Register = (on, options) => {
       // sin lectura inicial: el panel espera a la primera medición
     }
 
+    void revisarCompactacion($)
+
     const propia = await versionDelMod($)
     await update($, modVersion, () => propia)
     // en segundo plano: la consulta a GitHub no debe demorar el arranque de la sesión
@@ -1633,6 +1662,11 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     await update($, contexto, () => e.context)
+
+    // cambiar de modelo o de ajustes mueve la ventana de compactación, y la medición no la trae
+    if (e.changed.includes('context')) {
+      void revisarCompactacion($)
+    }
 
     if (e.changed.includes('rateLimits')) {
       await update($, limites, () => e.rateLimits)
@@ -1999,7 +2033,9 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANEL }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
 
-    const ctx: Contexto | null = await read($, contexto)
+    const medido: Contexto | null = await read($, contexto)
+    const ventanaDeCompactacion: number | null = await read($, compactacion)
+    const ctx = medido && llenadoDeContexto(medido, ventanaDeCompactacion)
     const lista: ModeloUsado[] = await read($, modelos)
     const texto: string | null = await read($, version)
     const propia: string | null = await read($, modVersion)
